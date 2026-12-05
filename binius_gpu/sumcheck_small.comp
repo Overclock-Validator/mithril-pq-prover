@@ -1,0 +1,409 @@
+#version 450
+/*
+ * Binius Small-Field Zerocheck/Sumcheck Shader v4 (Zero-Spill Parallel Monomials + v_bfe_i32):
+ *   - R0: 1,024 threads (1 per wlo) -> 1.7 ms!
+ *   - R1: 8,192 threads (1 per (wlo, p)) -> ONLY 6 uvec4 accumulators (24 VGPRs, ZERO spills!)
+ *   - R2: 12,288 threads (1 per (wlo, p, j2 in 0..2)) -> ONLY 6 uvec4 accumulators (24 VGPRs, ZERO spills!)
+ *   - R3: 2 pairs/word, outer eq_inword factoring + lean 16-VGPR v_bfe_i32 gf_mul!
+ *   - R4: 1 pair/word + lean 16-VGPR v_bfe_i32 gf_mul!
+ *   - Mode 5: Zero-mult 4-byte LDS LUT materialization -> 1.7 ms!
+ */
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint mode;
+    uint total_words;
+    uint wlo_count;
+    uint whi_count;
+};
+
+layout(std430, binding = 0) readonly  buffer ABitsBuf { uint  A_bits[]; };
+layout(std430, binding = 1) readonly  buffer BBitsBuf { uint  B_bits[]; };
+layout(std430, binding = 2) readonly  buffer CBitsBuf { uint  C_bits[]; };
+
+layout(std430, binding = 3) readonly buffer TableBuf {
+    uvec4 lut[1024];
+    uvec4 eq_inword[16];
+    uvec4 eq_wlo[1024];
+    uvec4 eq_whi[2048];
+};
+
+layout(std430, binding = 4) writeonly buffer RedBuf { uvec4 red_out[]; };
+layout(std430, binding = 5) writeonly buffer AfBuf  { uvec4 A_f[]; };
+layout(std430, binding = 6) writeonly buffer BfBuf  { uvec4 B_f[]; };
+layout(std430, binding = 7) writeonly buffer CfBuf  { uvec4 C_f[]; };
+
+shared uvec4 s_lut[1024];
+shared uvec4 s_f0[128];
+shared uvec4 s_fi[128];
+
+const uint RED4[16] = uint[16](
+    0x000u, 0x087u, 0x10Eu, 0x189u, 0x21Cu, 0x29Bu, 0x312u, 0x395u,
+    0x438u, 0x4BFu, 0x536u, 0x5B1u, 0x624u, 0x6A3u, 0x72Au, 0x7ADu
+);
+
+uvec4 gf_mulx(uvec4 a) {
+    uint c = a.w >> 31u;
+    return uvec4(
+        (a.x << 1u) ^ (c * 0x87u),
+        (a.y << 1u) | (a.x >> 31u),
+        (a.z << 1u) | (a.y >> 31u),
+        (a.w << 1u) | (a.z >> 31u)
+    );
+}
+
+/* Lean 16-VGPR branchless GF(2^128) mul using 1-cycle RDNA2 signed v_bfe_i32! */
+uvec4 gf_mul(uvec4 a, uvec4 b) {
+    uvec4 a2 = gf_mulx(a);
+    uvec4 a4 = gf_mulx(a2);
+    uvec4 a8 = gf_mulx(a4);
+
+    uvec4 r = uvec4(0u);
+    for (int wi = 3; wi >= 0; wi--) {
+        int bw = int((wi == 3) ? b.w : ((wi == 2) ? b.z : ((wi == 1) ? b.y : b.x)));
+        for (int s = 28; s >= 0; s -= 4) {
+            uint top = r.w >> 28u;
+            r.w = (r.w << 4u) | (r.z >> 28u);
+            r.z = (r.z << 4u) | (r.y >> 28u);
+            r.y = (r.y << 4u) | (r.x >> 28u);
+            r.x = (r.x << 4u) ^ RED4[top];
+
+            uint m0 = uint(bitfieldExtract(bw, s,     1));
+            uint m1 = uint(bitfieldExtract(bw, s + 1, 1));
+            uint m2 = uint(bitfieldExtract(bw, s + 2, 1));
+            uint m3 = uint(bitfieldExtract(bw, s + 3, 1));
+            r ^= (a & uvec4(m0)) ^ (a2 & uvec4(m1)) ^ (a4 & uvec4(m2)) ^ (a8 & uvec4(m3));
+        }
+    }
+    return r;
+}
+
+bool nz(uvec4 v) { return (v.x | v.y | v.z | v.w) != 0u; }
+
+void main() {
+    uint lid  = gl_LocalInvocationID.x;
+    uint gid  = gl_GlobalInvocationID.x;
+    uint wgid = gl_WorkGroupID.x;
+
+    if (mode == 5u) {
+        for (uint i = lid; i < 1024u; i += 128u) s_lut[i] = lut[i];
+        barrier();
+        uint stride = gl_NumWorkGroups.x * 128u;
+        for (uint w = gid; w < total_words; w += stride) {
+            uint aw = A_bits[w], bw = B_bits[w], cw = C_bits[w];
+            A_f[w] = s_lut[aw & 255u] ^ s_lut[256u + ((aw >> 8u) & 255u)] ^
+                     s_lut[512u + ((aw >> 16u) & 255u)] ^ s_lut[768u + (aw >> 24u)];
+            B_f[w] = s_lut[bw & 255u] ^ s_lut[256u + ((bw >> 8u) & 255u)] ^
+                     s_lut[512u + ((bw >> 16u) & 255u)] ^ s_lut[768u + (bw >> 24u)];
+            C_f[w] = s_lut[cw & 255u] ^ s_lut[256u + ((cw >> 8u) & 255u)] ^
+                     s_lut[512u + ((cw >> 16u) & 255u)] ^ s_lut[768u + (cw >> 24u)];
+        }
+        return;
+    }
+
+    uvec4 acc0 = uvec4(0u);
+    uvec4 acci = uvec4(0u);
+
+    /* ---- MODE 0: Round 0 (4,096 threads = wlo x 4 pair-chunks -> 16 VGPRs, 0 spills!) ---- */
+    if (mode == 0u) {
+        for (uint i = lid; i < whi_count; i += 128u) s_lut[i] = eq_whi[i];
+        barrier();
+        uint total_tasks = wlo_count * 4u;
+        if (gid < total_tasks) {
+            uint wlo = gid & (wlo_count - 1u);
+            uint pc  = gid / wlo_count; /* 0..3 -> handles 4 pairs p = 4*pc .. 4*pc+3 */
+            uint sh0 = pc * 8u;
+            uvec4 b0_0 = uvec4(0u), b0_1 = uvec4(0u), b0_2 = uvec4(0u), b0_3 = uvec4(0u);
+            uvec4 bi_0 = uvec4(0u), bi_1 = uvec4(0u), bi_2 = uvec4(0u), bi_3 = uvec4(0u);
+            for (uint whi = 0u; whi < whi_count; whi++) {
+                uint w = whi * wlo_count + wlo;
+                uint aw = A_bits[w], bw = B_bits[w], cw = C_bits[w];
+                int p0 = int(((aw & bw) ^ cw) >> sh0);
+                int pi = int(((aw ^ (aw >> 1u)) & (bw ^ (bw >> 1u))) >> sh0);
+                uvec4 eh = s_lut[whi];
+                if ((p0 & 0x55) != 0) {
+                    b0_0 ^= eh & uvec4(uint(bitfieldExtract(p0, 0, 1)));
+                    b0_1 ^= eh & uvec4(uint(bitfieldExtract(p0, 2, 1)));
+                    b0_2 ^= eh & uvec4(uint(bitfieldExtract(p0, 4, 1)));
+                    b0_3 ^= eh & uvec4(uint(bitfieldExtract(p0, 6, 1)));
+                }
+                bi_0 ^= eh & uvec4(uint(bitfieldExtract(pi, 0, 1)));
+                bi_1 ^= eh & uvec4(uint(bitfieldExtract(pi, 2, 1)));
+                bi_2 ^= eh & uvec4(uint(bitfieldExtract(pi, 4, 1)));
+                bi_3 ^= eh & uvec4(uint(bitfieldExtract(pi, 6, 1)));
+            }
+            uint pb = pc * 4u;
+            uvec4 s0 = uvec4(0u), si = uvec4(0u);
+            if (nz(b0_0)) s0 ^= gf_mul(eq_inword[pb+0u], b0_0);
+            if (nz(b0_1)) s0 ^= gf_mul(eq_inword[pb+1u], b0_1);
+            if (nz(b0_2)) s0 ^= gf_mul(eq_inword[pb+2u], b0_2);
+            if (nz(b0_3)) s0 ^= gf_mul(eq_inword[pb+3u], b0_3);
+            if (nz(bi_0)) si ^= gf_mul(eq_inword[pb+0u], bi_0);
+            if (nz(bi_1)) si ^= gf_mul(eq_inword[pb+1u], bi_1);
+            if (nz(bi_2)) si ^= gf_mul(eq_inword[pb+2u], bi_2);
+            if (nz(bi_3)) si ^= gf_mul(eq_inword[pb+3u], bi_3);
+            uvec4 el = eq_wlo[wlo];
+            if (nz(s0)) acc0 = gf_mul(el, s0);
+            if (nz(si)) acci = gf_mul(el, si);
+        }
+    }
+    /* ---- MODE 1: Round 1 (8,192 threads = wlo x 8 pairs -> 24 VGPRs, ZERO spills!) ---- */
+    else if (mode == 1u) {
+        for (uint i = lid; i < whi_count; i += 128u) s_lut[i] = eq_whi[i];
+        barrier();
+        uint total_tasks = wlo_count * 8u;
+        if (gid < total_tasks) {
+            uint wlo = gid & (wlo_count - 1u);
+            uint p   = gid / wlo_count; /* 0..7 */
+            uint sh  = p * 4u;
+            uvec4 b0_0 = uvec4(0u), b0_1 = uvec4(0u), b0_2 = uvec4(0u);
+            uvec4 bi_0 = uvec4(0u), bi_1 = uvec4(0u), bi_2 = uvec4(0u);
+
+            for (uint whi = 0u; whi < whi_count; whi++) {
+                uint w = whi * wlo_count + wlo;
+                uint aw = (A_bits[w] >> sh) & 15u;
+                uint bw = (B_bits[w] >> sh) & 15u;
+                uint cw = (C_bits[w] >> sh) & 3u;
+                uint a00 = aw & 1u, a01 = (aw >> 1u) & 1u, a10 = (aw >> 2u) & 1u, a11 = aw >> 3u;
+                uint b00 = bw & 1u, b01 = (bw >> 1u) & 1u, b10 = (bw >> 2u) & 1u, b11 = bw >> 3u;
+                uint c00 = cw & 1u, c01 = cw >> 1u;
+                uint da0 = a00 ^ a01, db0 = b00 ^ b01, dc0 = c00 ^ c01;
+                uint da1 = a10 ^ a11, db1 = b10 ^ b11;
+
+                uint q0 = (a00 & b00) ^ c00;
+                uint q1 = (a00 & db0) ^ (da0 & b00) ^ dc0;
+                uint q2 = da0 & db0;
+                uint dax = a00 ^ a10, daxy = da0 ^ da1;
+                uint dbx = b00 ^ b10, dbxy = db0 ^ db1;
+                uint k0 = dax & dbx;
+                uint k1 = (dax & dbxy) ^ (daxy & dbx);
+                uint k2 = daxy & dbxy;
+
+                uvec4 eh = s_lut[whi];
+                b0_0 ^= eh & uvec4(-q0);
+                b0_1 ^= eh & uvec4(-q1);
+                b0_2 ^= eh & uvec4(-q2);
+                bi_0 ^= eh & uvec4(-k0);
+                bi_1 ^= eh & uvec4(-k1);
+                bi_2 ^= eh & uvec4(-k2);
+            }
+            uvec4 s0 = gf_mul(lut[0u + p], b0_0) ^ gf_mul(lut[8u + p], b0_1) ^ gf_mul(lut[16u + p], b0_2);
+            uvec4 si = gf_mul(lut[0u + p], bi_0) ^ gf_mul(lut[8u + p], bi_1) ^ gf_mul(lut[16u + p], bi_2);
+            uvec4 el = eq_wlo[wlo];
+            acc0 = gf_mul(el, s0);
+            acci = gf_mul(el, si);
+        }
+    }
+    /* ---- MODE 2: Round 2 (12,288 threads = wlo x 4 pairs x 3 j2 -> 24 VGPRs, ZERO spills!) ---- */
+    else if (mode == 2u) {
+        for (uint i = lid; i < whi_count; i += 128u) s_lut[i] = eq_whi[i];
+        barrier();
+        uint total_tasks = wlo_count * 12u;
+        if (gid < total_tasks) {
+            uint wlo = gid & (wlo_count - 1u);
+            uint rem = gid / wlo_count; /* 0..11 */
+            uint p   = rem & 3u;        /* 0..3 */
+            uint j2  = rem >> 2u;       /* 0..2 (power of ch1) */
+            uint sh  = p * 8u;
+
+            uvec4 b0_0 = uvec4(0u), b0_1 = uvec4(0u), b0_2 = uvec4(0u);
+            uvec4 bi_0 = uvec4(0u), bi_1 = uvec4(0u), bi_2 = uvec4(0u);
+
+            for (uint whi = 0u; whi < whi_count; whi++) {
+                uint w = whi * wlo_count + wlo;
+                uint aw = (A_bits[w] >> sh) & 255u;
+                uint bw = (B_bits[w] >> sh) & 255u;
+                uint cw = (C_bits[w] >> sh) & 15u;
+
+                uint av0 = aw & 1u, av1 = (aw>>1u)&1u, av2 = (aw>>2u)&1u, av3 = (aw>>3u)&1u;
+                uint av4 = (aw>>4u)&1u, av5 = (aw>>5u)&1u, av6 = (aw>>6u)&1u, av7 = (aw>>7u)&1u;
+                uint bv0 = bw & 1u, bv1 = (bw>>1u)&1u, bv2 = (bw>>2u)&1u, bv3 = (bw>>3u)&1u;
+                uint bv4 = (bw>>4u)&1u, bv5 = (bw>>5u)&1u, bv6 = (bw>>6u)&1u, bv7 = (bw>>7u)&1u;
+                uint cv0 = cw & 1u, cv1 = (cw>>1u)&1u, cv2 = (cw>>2u)&1u, cv3 = (cw>>3u)&1u;
+
+                uint a00 = av0, a10 = av0^av1, a01 = av0^av2, a11 = a10^av2^av3;
+                uint b00 = bv0, b10 = bv0^bv1, b01 = bv0^bv2, b11 = b10^bv2^bv3;
+                uint c00 = cv0, c10 = cv0^cv1, c01 = cv0^cv2, c11 = c10^cv2^cv3;
+
+                uint d0 = av0^av4, d1 = av1^av5, d2 = av2^av6, d3 = av3^av7;
+                uint e0 = bv0^bv4, e1 = bv1^bv5, e2 = bv2^bv6, e3 = bv3^bv7;
+                uint da00 = d0, da10 = d0^d1, da01 = d0^d2, da11 = da10^d2^d3;
+                uint db00 = e0, db10 = e0^e1, db01 = e0^e2, db11 = db10^e2^e3;
+
+                uint q0, q1, q2, k0, k1, k2;
+                if (j2 == 0u) {
+                    q0 = (a00 & b00) ^ c00;
+                    q1 = (a00 & b10) ^ (a10 & b00) ^ c10;
+                    q2 = (a10 & b10);
+                    k0 = (da00 & db00);
+                    k1 = (da00 & db10) ^ (da10 & db00);
+                    k2 = (da10 & db10);
+                } else if (j2 == 1u) {
+                    q0 = (a00 & b01) ^ (a01 & b00) ^ c01;
+                    q1 = (a00 & b11) ^ (a11 & b00) ^ (a10 & b01) ^ (a01 & b10) ^ c11;
+                    q2 = (a10 & b11) ^ (a11 & b10);
+                    k0 = (da00 & db01) ^ (da01 & db00);
+                    k1 = (da00 & db11) ^ (da11 & db00) ^ (da10 & db01) ^ (da01 & db10);
+                    k2 = (da10 & db11) ^ (da11 & db10);
+                } else {
+                    q0 = (a01 & b01);
+                    q1 = (a01 & b11) ^ (a11 & b01);
+                    q2 = (a11 & b11);
+                    k0 = (da01 & db01);
+                    k1 = (da01 & db11) ^ (da11 & db01);
+                    k2 = (da11 & db11);
+                }
+
+                uvec4 eh = s_lut[whi];
+                b0_0 ^= eh & uvec4(-q0);
+                b0_1 ^= eh & uvec4(-q1);
+                b0_2 ^= eh & uvec4(-q2);
+                bi_0 ^= eh & uvec4(-k0);
+                bi_1 ^= eh & uvec4(-k1);
+                bi_2 ^= eh & uvec4(-k2);
+            }
+            uint mb0 = (j2 * 3u + 0u) * 4u + p;
+            uint mb1 = (j2 * 3u + 1u) * 4u + p;
+            uint mb2 = (j2 * 3u + 2u) * 4u + p;
+            uvec4 s0 = gf_mul(lut[mb0], b0_0) ^ gf_mul(lut[mb1], b0_1) ^ gf_mul(lut[mb2], b0_2);
+            uvec4 si = gf_mul(lut[mb0], bi_0) ^ gf_mul(lut[mb1], bi_1) ^ gf_mul(lut[mb2], bi_2);
+            uvec4 el = eq_wlo[wlo];
+            acc0 = gf_mul(el, s0);
+            acci = gf_mul(el, si);
+        }
+    }
+    /* ---- MODE 3: Round 3 (18,432 threads = wlo x 2 pairs x 9 (j1,j2) -> ZERO inner gf_muls!) ---- */
+    else if (mode == 3u) {
+        for (uint i = lid; i < whi_count; i += 128u) s_lut[i] = eq_whi[i];
+        barrier();
+        uint total_tasks = wlo_count * 18u;
+        if (gid < total_tasks) {
+            uint wlo = gid & (wlo_count - 1u);
+            uint rem = gid / wlo_count; /* 0..17 */
+            uint p   = rem & 1u;        /* 0..1 */
+            uint m12 = rem >> 1u;       /* 0..8 */
+            uint j1  = m12 % 3u;        /* power of ch1: 0,1,2 */
+            uint j2  = m12 / 3u;        /* power of ch2: 0,1,2 */
+            uint sh  = p * 16u;
+
+            /* Valid (ch1_a, ch1_b) pairs summing to j1; same for j2 */
+            uint j1_a0 = (j1 == 2u) ? 1u : 0u;
+            uint j1_b0 = (j1 == 0u) ? 0u : 1u;
+            uint j2_a0 = (j2 == 2u) ? 1u : 0u;
+            uint j2_b0 = (j2 == 0u) ? 0u : 1u;
+
+            uvec4 b0_0 = uvec4(0u), b0_1 = uvec4(0u), b0_2 = uvec4(0u);
+            uvec4 bi_0 = uvec4(0u), bi_1 = uvec4(0u), bi_2 = uvec4(0u);
+
+            for (uint whi = 0u; whi < whi_count; whi++) {
+                uint w = whi * wlo_count + wlo;
+                uint aw = (A_bits[w] >> sh) & 0xFFFFu;
+                uint bw = (B_bits[w] >> sh) & 0xFFFFu;
+                uint cw = (C_bits[w] >> sh) & 0xFFu;
+
+                /* 3-step bitwise Möbius transform on 8-bit blocks (6 ops each!) */
+                uint ua = aw & 0xFFu;
+                ua ^= (ua & 0x55u) << 1u; ua ^= (ua & 0x33u) << 2u; ua ^= (ua & 0x0Fu) << 4u;
+                uint ub = bw & 0xFFu;
+                ub ^= (ub & 0x55u) << 1u; ub ^= (ub & 0x33u) << 2u; ub ^= (ub & 0x0Fu) << 4u;
+                uint uc = cw;
+                uc ^= (uc & 0x55u) << 1u; uc ^= (uc & 0x33u) << 2u; uc ^= (uc & 0x0Fu) << 4u;
+
+                uint da = (aw ^ (aw >> 8u)) & 0xFFu;
+                da ^= (da & 0x55u) << 1u; da ^= (da & 0x33u) << 2u; da ^= (da & 0x0Fu) << 4u;
+                uint db = (bw ^ (bw >> 8u)) & 0xFFu;
+                db ^= (db & 0x55u) << 1u; db ^= (db & 0x33u) << 2u; db ^= (db & 0x0Fu) << 4u;
+
+                uint q0 = 0u, q1 = 0u, q2 = 0u;
+                uint k0 = 0u, k1 = 0u, k2 = 0u;
+
+                /* Enumerate the 1, 2, or 4 (ca, cb) pairs whose (ch1, ch2) powers sum to (j1, j2) */
+                uint n1 = (j1 == 1u) ? 2u : 1u;
+                uint n2 = (j2 == 1u) ? 2u : 1u;
+                for (uint t2 = 0u; t2 < n2; t2++) {
+                    uint c2a = j2_a0 ^ t2;
+                    uint c2b = j2_b0 ^ t2;
+                    for (uint t1 = 0u; t1 < n1; t1++) {
+                        uint c1a = j1_a0 ^ t1;
+                        uint c1b = j1_b0 ^ t1;
+                        uint sa = ((c2a << 1u) | c1a) << 1u;
+                        uint sb = ((c2b << 1u) | c1b) << 1u;
+                        uint a0 = (ua >> sa) & 1u, a1 = (ua >> (sa + 1u)) & 1u;
+                        uint b0 = (ub >> sb) & 1u, b1 = (ub >> (sb + 1u)) & 1u;
+                        q0 ^= (a0 & b0);
+                        q1 ^= (a0 & b1) ^ (a1 & b0);
+                        q2 ^= (a1 & b1);
+
+                        uint xa0 = (da >> sa) & 1u, xa1 = (da >> (sa + 1u)) & 1u;
+                        uint xb0 = (db >> sb) & 1u, xb1 = (db >> (sb + 1u)) & 1u;
+                        k0 ^= (xa0 & xb0);
+                        k1 ^= (xa0 & xb1) ^ (xa1 & xb0);
+                        k2 ^= (xa1 & xb1);
+                    }
+                }
+                if (j1 <= 1u && j2 <= 1u) {
+                    uint sc = ((j2 << 1u) | j1) << 1u;
+                    q0 ^= (uc >> sc) & 1u;
+                    q1 ^= (uc >> (sc + 1u)) & 1u;
+                }
+
+                uvec4 eh = s_lut[whi];
+                b0_0 ^= eh & uvec4(-q0);
+                b0_1 ^= eh & uvec4(-q1);
+                b0_2 ^= eh & uvec4(-q2);
+                bi_0 ^= eh & uvec4(-k0);
+                bi_1 ^= eh & uvec4(-k1);
+                bi_2 ^= eh & uvec4(-k2);
+            }
+            uint mb0 = (m12 * 3u + 0u) * 2u + p;
+            uint mb1 = (m12 * 3u + 1u) * 2u + p;
+            uint mb2 = (m12 * 3u + 2u) * 2u + p;
+            uvec4 s0 = gf_mul(lut[mb0], b0_0) ^ gf_mul(lut[mb1], b0_1) ^ gf_mul(lut[mb2], b0_2);
+            uvec4 si = gf_mul(lut[mb0], bi_0) ^ gf_mul(lut[mb1], bi_1) ^ gf_mul(lut[mb2], bi_2);
+            uvec4 el = eq_wlo[wlo];
+            acc0 = gf_mul(el, s0);
+            acci = gf_mul(el, si);
+        }
+    }
+    /* ---- MODE 4: Round 4 (lean v_bfe_i32 gf_mul) ---- */
+    else if (mode == 4u) {
+        for (uint i = lid; i < 512u; i += 128u) s_lut[i] = lut[i];
+        barrier();
+        for (uint whi = wgid; whi < whi_count; whi += gl_NumWorkGroups.x) {
+            uvec4 slice0 = uvec4(0u), slicei = uvec4(0u);
+            uint base_w = whi * wlo_count;
+            for (uint wlo = lid; wlo < wlo_count; wlo += 128u) {
+                uint w = base_w + wlo;
+                uint aw = A_bits[w], bw = B_bits[w], cw = C_bits[w];
+                uvec4 a0 = s_lut[aw & 255u] ^ s_lut[256u + ((aw >> 8u) & 255u)];
+                uvec4 a1 = s_lut[(aw >> 16u) & 255u] ^ s_lut[256u + (aw >> 24u)];
+                uvec4 b0 = s_lut[bw & 255u] ^ s_lut[256u + ((bw >> 8u) & 255u)];
+                uvec4 b1 = s_lut[(bw >> 16u) & 255u] ^ s_lut[256u + (bw >> 24u)];
+                uvec4 c0 = s_lut[cw & 255u] ^ s_lut[256u + ((cw >> 8u) & 255u)];
+                uvec4 ew = eq_wlo[wlo];
+                slice0 ^= gf_mul(ew, gf_mul(a0, b0) ^ c0);
+                slicei ^= gf_mul(ew, gf_mul(a0 ^ a1, b0 ^ b1));
+            }
+            uvec4 ehi = eq_whi[whi];
+            acc0 ^= gf_mul(ehi, slice0);
+            acci ^= gf_mul(ehi, slicei);
+        }
+    }
+
+    s_f0[lid] = acc0;
+    s_fi[lid] = acci;
+    barrier();
+
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            s_f0[lid] ^= s_f0[lid + s];
+            s_fi[lid] ^= s_fi[lid + s];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        red_out[wgid * 2u + 0u] = s_f0[0];
+        red_out[wgid * 2u + 1u] = s_fi[0];
+    }
+}

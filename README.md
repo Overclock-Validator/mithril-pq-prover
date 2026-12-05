@@ -1,0 +1,31 @@
+# Mithril PQ prover
+
+Research code for proving batches of Grøstl-P512 computations and exploring hash-based transaction authentication. The snapshot contains reference and optimized CPU provers, serialized RS32 proofs, wallet experiments, GPU kernels, and Lean models.
+
+## Reproduce the 8K proof
+
+On an AVX-512/GFNI-capable Linux host with GCC, run the following from the repository root. The roadmap classifies this 156-query configuration as a diagnostic benchmark profile. This builds both narrow-leaf provers for 8,192 independent permutations, generates a proof with each, compares their wire bytes with the supplied fixture, and verifies the optimized output with the reference implementation.
+
+```bash
+set -eu
+build_dir=$(mktemp -d)
+for variant in mithril_rs32 mithril_rs32_opt; do
+  gcc -O3 -march=native -I. -Ibinius_gpu -Iengine -Iexperiments \
+    -DP1_CAT1_256 -DP1_FRI_156Q -DP1_POW_BITS=0 -DP1_NARROW_RS32 \
+    -DP1_LOG_HASHES=13 "experiments/$variant.c" -o "$build_dir/$variant" -lpthread -lm
+  "$build_dir/$variant" --nt=1 --wl=0 --iters=1 --dump-proof="$build_dir/$variant.bin"
+done
+cmp "$build_dir/mithril_rs32.bin" "$build_dir/mithril_rs32_opt.bin"
+cmp "$build_dir/mithril_rs32.bin" rs32_fixtures/mithril_rs16_8k_indep_radix448.bin
+"$build_dir/mithril_rs32" --nt=1 --wl=0 --verify-proof="$build_dir/mithril_rs32_opt.bin"
+```
+
+## Reproduced checks
+
+- On a Ryzen 7 9700X, the two 8K outputs and the fixture shared SHA-256 `3f5b0b03d3fa2b35fbeaba549605bb4dbbc68ca6e72214252005fcbf12e29874` (247,804 bytes). Each prover passed seven tamper checks. The reference verifier accepted the optimized proof and all five standard fixtures (8K, 16K, 64K, and 262K Radix448, plus 262K seven-round).
+- The C test passed 16 protocol-profile and wire-format checks and its Merkle parent domain-separation check. The Python harness agreed with the independent BLAKE3 library in 96 cases. The wallet state-machine suite passed all eight checks using stubbed WOTS signing and verification.
+- Lean 4.19.0 built the default library. The supplied axiom audit inspected 14 declarations. Checking `PohWotsPQ/MithrilOptIdentities.lean` separately also succeeded.
+
+## Snapshot coverage
+
+The [CPU status notes](MITHRIL_STATUS_AND_DIRECTIONS.md) report historical Ryzen 9 9950X timings. The [checkpoint manifest](AUDIT_AND_CHECKPOINT_MANIFEST.md) and [roadmap](MITHRIL_STATUS_AND_ROADMAP.md) cover additional artifacts. Three C++ tests under `tests/` require headers from a separate `cuda/` tree absent from this snapshot. The `cuda-ghash/` suite includes its own kernels, but its Rust vector generators are also absent. Some Lean modules named in the historical notes belong to other checkpoints. GPU execution and historical throughput figures were outside the publication checks.

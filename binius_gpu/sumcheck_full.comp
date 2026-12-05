@@ -1,0 +1,213 @@
+#version 450
+/*
+ * Fused Fold(j-1) + Eval(j) GPU Sumcheck Shader v7:
+ *   mode 0 (FUSED!): 3-factor eq (eq_A[lid] * eq_B[b] * eq_C[c]) + 4 KB LDS
+ *     8-bit s_eb8[256] multiplier (4.4x faster eq multiplies!) + 8 KB LDS
+ *     32x16 nibble-LUT fold!
+ *   mode 1 (Fold only): Final GPU fold into <= 4096 elems before host finish.
+ */
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint mode;
+    uint num_pairs;
+    uint b_cnt;
+    uint c_cnt;
+};
+
+layout(std430, binding = 0) readonly  buffer AInBuf  { uvec4 A_in[];  };
+layout(std430, binding = 1) readonly  buffer BInBuf  { uvec4 B_in[];  };
+layout(std430, binding = 2) readonly  buffer CInBuf  { uvec4 C_in[];  };
+layout(std430, binding = 3) writeonly buffer AOutBuf { uvec4 A_out[]; };
+layout(std430, binding = 4) writeonly buffer BOutBuf { uvec4 B_out[]; };
+layout(std430, binding = 5) writeonly buffer COutBuf { uvec4 C_out[]; };
+layout(std430, binding = 6) readonly  buffer EqBuf   {
+    uvec4 eq_A[128];
+    uvec4 eq_B[512];
+    uvec4 eq_C[512];
+    uvec4 ch_lut[512];
+};
+layout(std430, binding = 7) writeonly buffer RedBuf  { uvec4 red_out[]; };
+
+shared uvec4 s_ch[512];   /* 8 KB */
+shared uvec4 s_eb8[256];  /* 4 KB */
+shared uint  s_red8[256]; /* 1 KB */
+shared uvec4 s_f0[128];
+shared uvec4 s_fi[128];
+
+const uint RED4[16] = uint[16](
+    0x000u, 0x087u, 0x10Eu, 0x189u, 0x21Cu, 0x29Bu, 0x312u, 0x395u,
+    0x438u, 0x4BFu, 0x536u, 0x5B1u, 0x624u, 0x6A3u, 0x72Au, 0x7ADu
+);
+
+uvec4 gf_mulx(uvec4 a) {
+    uint c = a.w >> 31u;
+    return uvec4(
+        (a.x << 1u) ^ (c * 0x87u),
+        (a.y << 1u) | (a.x >> 31u),
+        (a.z << 1u) | (a.y >> 31u),
+        (a.w << 1u) | (a.z >> 31u)
+    );
+}
+
+uvec4 gf_mul(uvec4 a, uvec4 b) {
+    uvec4 a2 = gf_mulx(a);
+    uvec4 a4 = gf_mulx(a2);
+    uvec4 a8 = gf_mulx(a4);
+    uvec4 r = uvec4(0u);
+    for (int wi = 3; wi >= 0; wi--) {
+        int bw = int((wi == 3) ? b.w : ((wi == 2) ? b.z : ((wi == 1) ? b.y : b.x)));
+        for (int s = 28; s >= 0; s -= 4) {
+            uint top = r.w >> 28u;
+            r.w = (r.w << 4u) | (r.z >> 28u);
+            r.z = (r.z << 4u) | (r.y >> 28u);
+            r.y = (r.y << 4u) | (r.x >> 28u);
+            r.x = (r.x << 4u) ^ RED4[top];
+            uint m0 = uint(bitfieldExtract(bw, s,     1));
+            uint m1 = uint(bitfieldExtract(bw, s + 1, 1));
+            uint m2 = uint(bitfieldExtract(bw, s + 2, 1));
+            uint m3 = uint(bitfieldExtract(bw, s + 3, 1));
+            r ^= (a & uvec4(m0)) ^ (a2 & uvec4(m1)) ^ (a4 & uvec4(m2)) ^ (a8 & uvec4(m3));
+        }
+    }
+    return r;
+}
+
+uvec4 gf_mul_eb8(uvec4 x) {
+    uvec4 r = uvec4(0u);
+    for (int wi = 3; wi >= 0; wi--) {
+        uint xw = (wi == 3) ? x.w : ((wi == 2) ? x.z : ((wi == 1) ? x.y : x.x));
+        for (int s = 24; s >= 0; s -= 8) {
+            uint top = r.w >> 24u;
+            r.w = (r.w << 8u) | (r.z >> 24u);
+            r.z = (r.z << 8u) | (r.y >> 24u);
+            r.y = (r.y << 8u) | (r.x >> 24u);
+            r.x = (r.x << 8u) ^ s_red8[top];
+            r ^= s_eb8[(xw >> uint(s)) & 255u];
+        }
+    }
+    return r;
+}
+
+uvec4 gf_mul_ch_lut(uvec4 x) {
+    uvec4 r = uvec4(0u);
+    uint w = x.x;
+    for (uint k = 0u; k < 8u; k++) r ^= s_ch[k * 16u + ((w >> (k * 4u)) & 15u)];
+    w = x.y;
+    for (uint k = 0u; k < 8u; k++) r ^= s_ch[(8u  + k) * 16u + ((w >> (k * 4u)) & 15u)];
+    w = x.z;
+    for (uint k = 0u; k < 8u; k++) r ^= s_ch[(16u + k) * 16u + ((w >> (k * 4u)) & 15u)];
+    w = x.w;
+    for (uint k = 0u; k < 8u; k++) r ^= s_ch[(24u + k) * 16u + ((w >> (k * 4u)) & 15u)];
+    return r;
+}
+
+void build_eb8_lds(uvec4 e, uint lid) {
+    uvec4 e0 = e;
+    uvec4 e1 = gf_mulx(e0);
+    uvec4 e2 = gf_mulx(e1);
+    uvec4 e3 = gf_mulx(e2);
+    uvec4 e4 = gf_mulx(e3);
+    uvec4 e5 = gf_mulx(e4);
+    uvec4 e6 = gf_mulx(e5);
+    uvec4 e7 = gf_mulx(e6);
+    uvec4 v = uvec4(0u);
+    if ((lid & 1u)  != 0u) v ^= e0;
+    if ((lid & 2u)  != 0u) v ^= e1;
+    if ((lid & 4u)  != 0u) v ^= e2;
+    if ((lid & 8u)  != 0u) v ^= e3;
+    if ((lid & 16u) != 0u) v ^= e4;
+    if ((lid & 32u) != 0u) v ^= e5;
+    if ((lid & 64u) != 0u) v ^= e6;
+    s_eb8[lid]        = v;
+    s_eb8[lid + 128u] = v ^ e7;
+}
+
+void main() {
+    uint lid  = gl_LocalInvocationID.x;
+    uint gid  = gl_GlobalInvocationID.x;
+    uint wgid = gl_WorkGroupID.x;
+
+    for (uint i = lid; i < 512u; i += 128u) s_ch[i] = ch_lut[i];
+    if (mode == 0u) {
+        for (uint t = 0u; t < 2u; t++) {
+            uint x = lid + t * 128u;
+            uint r = 0u;
+            for (uint k = 0u; k < 8u; k++) {
+                if (((x >> k) & 1u) != 0u) r ^= (0x87u << k);
+            }
+            s_red8[x] = r;
+        }
+    }
+    barrier();
+
+    if (mode == 1u) {
+        uint stride = gl_NumWorkGroups.x * 128u;
+        for (uint i = gid; i < num_pairs; i += stride) {
+            uint i0 = i * 2u, i1 = i0 + 1u;
+            uvec4 a0 = A_in[i0], a1 = A_in[i1];
+            uvec4 b0 = B_in[i0], b1 = B_in[i1];
+            uvec4 c0 = C_in[i0], c1 = C_in[i1];
+            A_out[i] = a0 ^ gf_mul_ch_lut(a0 ^ a1);
+            B_out[i] = b0 ^ gf_mul_ch_lut(b0 ^ b1);
+            C_out[i] = c0 ^ gf_mul_ch_lut(c0 ^ c1);
+        }
+        return;
+    }
+
+    uvec4 eA = eq_A[lid];
+    uvec4 acc0 = uvec4(0u);
+    uvec4 acci = uvec4(0u);
+
+    for (uint c = wgid; c < c_cnt; c += gl_NumWorkGroups.x) {
+        uvec4 s0 = uvec4(0u), si = uvec4(0u);
+        uint c_base = c * b_cnt;
+        for (uint b = 0u; b < b_cnt; b++) {
+            build_eb8_lds(eq_B[b], lid);
+            barrier();
+
+            uint idx = (c_base + b) * 128u + lid;
+            uint o0 = idx * 2u, o1 = o0 + 1u;
+            uint i0 = idx * 4u;
+
+            uvec4 x0 = A_in[i0+0u], x1 = A_in[i0+1u], x2 = A_in[i0+2u], x3 = A_in[i0+3u];
+            uvec4 a0 = x0 ^ gf_mul_ch_lut(x0 ^ x1);
+            uvec4 a1 = x2 ^ gf_mul_ch_lut(x2 ^ x3);
+            A_out[o0] = a0; A_out[o1] = a1;
+
+            x0 = B_in[i0+0u]; x1 = B_in[i0+1u]; x2 = B_in[i0+2u]; x3 = B_in[i0+3u];
+            uvec4 b0 = x0 ^ gf_mul_ch_lut(x0 ^ x1);
+            uvec4 b1 = x2 ^ gf_mul_ch_lut(x2 ^ x3);
+            B_out[o0] = b0; B_out[o1] = b1;
+
+            x0 = C_in[i0+0u]; x1 = C_in[i0+1u]; x2 = C_in[i0+2u]; x3 = C_in[i0+3u];
+            uvec4 c0 = x0 ^ gf_mul_ch_lut(x0 ^ x1);
+            uvec4 c1 = x2 ^ gf_mul_ch_lut(x2 ^ x3);
+            C_out[o0] = c0; C_out[o1] = c1;
+
+            s0 ^= gf_mul_eb8(gf_mul(a0, b0) ^ c0);
+            si ^= gf_mul_eb8(gf_mul(a0 ^ a1, b0 ^ b1));
+            barrier();
+        }
+        uvec4 eC = eq_C[c];
+        acc0 ^= gf_mul(eC, s0);
+        acci ^= gf_mul(eC, si);
+    }
+
+    s_f0[lid] = gf_mul(eA, acc0);
+    s_fi[lid] = gf_mul(eA, acci);
+    barrier();
+
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            s_f0[lid] ^= s_f0[lid + s];
+            s_fi[lid] ^= s_fi[lid + s];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        red_out[wgid * 2u + 0u] = s_f0[0];
+        red_out[wgid * 2u + 1u] = s_fi[0];
+    }
+}

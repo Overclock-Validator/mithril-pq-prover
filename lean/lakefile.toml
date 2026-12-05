@@ -1,0 +1,6 @@
+name = "poh_wots_pq"
+version = "0.1.0"
+defaultTargets = ["PohWotsPQ"]
+
+[[lean_lib]]
+name = "PohWotsPQ"

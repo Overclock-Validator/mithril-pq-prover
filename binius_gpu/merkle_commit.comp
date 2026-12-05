@@ -1,0 +1,89 @@
+#version 450
+/*
+ * 2-Pass GPU BLAKE3 Merkle Commitment:
+ *   mode 0: Hash packed (A_bits, B_bits, C_bits) 64B blocks -> `num_blocks * 3` 32B leaves
+ *   mode 1: Reduce `in_leaves` in strides of 64 leaves (2048 B -> 1 hash) into <= 1024 roots
+ *           so CPU only hashes <= 32 KB (< 0.01 ms, zero WC BAR read penalty!)
+ */
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint mode;
+    uint count; /* mode 0: num_blocks_per_poly; mode 1: total_leaves */
+};
+
+layout(std430, binding = 0) readonly  buffer ABuf    { uint A_bits[];   };
+layout(std430, binding = 1) readonly  buffer BBuf    { uint B_bits[];   };
+layout(std430, binding = 2) readonly  buffer CBuf    { uint C_bits[];   };
+layout(std430, binding = 3) buffer           LeafBuf { uint leaves[];   };
+layout(std430, binding = 4) writeonly buffer RootBuf { uint roots[];    };
+
+uint rotr32(uint x, uint n) { return (x >> n) | (x << (32u - n)); }
+
+void g(inout uint a, inout uint b, inout uint c, inout uint d, uint mx, uint my) {
+    a = a + b + mx; d = rotr32(d ^ a, 16u);
+    c = c + d;      b = rotr32(b ^ c, 12u);
+    a = a + b + my; d = rotr32(d ^ a, 8u);
+    c = c + d;      b = rotr32(b ^ c, 7u);
+}
+
+void b3_compress(inout uint cv[8], uint m[16], uint ctr, uint blen, uint fl) {
+    uint v0 = cv[0], v1 = cv[1], v2 = cv[2], v3 = cv[3];
+    uint v4 = cv[4], v5 = cv[5], v6 = cv[6], v7 = cv[7];
+    uint v8  = 0x6A09E667u, v9  = 0xBB67AE85u, v10 = 0x3C6EF372u, v11 = 0xA54FF53Au;
+    uint v12 = ctr,         v13 = 0u,          v14 = blen,        v15 = fl;
+    const uint P[16] = uint[16](2u,6u,3u,10u,7u,0u,4u,13u,1u,11u,12u,5u,9u,14u,15u,8u);
+    for (uint r = 0u; r < 7u; r++) {
+        g(v0, v4, v8,  v12, m[0],  m[1]);
+        g(v1, v5, v9,  v13, m[2],  m[3]);
+        g(v2, v6, v10, v14, m[4],  m[5]);
+        g(v3, v7, v11, v15, m[6],  m[7]);
+        g(v0, v5, v10, v15, m[8],  m[9]);
+        g(v1, v6, v11, v12, m[10], m[11]);
+        g(v2, v7, v8,  v13, m[12], m[13]);
+        g(v3, v4, v9,  v14, m[14], m[15]);
+        if (r < 6u) {
+            uint t[16];
+            for (uint i = 0u; i < 16u; i++) t[i] = m[P[i]];
+            for (uint i = 0u; i < 16u; i++) m[i] = t[i];
+        }
+    }
+    cv[0] = v0 ^ v8;  cv[1] = v1 ^ v9;  cv[2] = v2 ^ v10; cv[3] = v3 ^ v11;
+    cv[4] = v4 ^ v12; cv[5] = v5 ^ v13; cv[6] = v6 ^ v14; cv[7] = v7 ^ v15;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint cv[8] = uint[8](
+        0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+        0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u
+    );
+
+    if (mode == 0u) {
+        uint total_blocks = count * 3u;
+        if (gid >= total_blocks) return;
+        uint poly = gid / count;
+        uint off  = (gid - poly * count) * 16u;
+        uint m[16];
+        if (poly == 0u)      for (uint i = 0u; i < 16u; i++) m[i] = A_bits[off + i];
+        else if (poly == 1u) for (uint i = 0u; i < 16u; i++) m[i] = B_bits[off + i];
+        else                 for (uint i = 0u; i < 16u; i++) m[i] = C_bits[off + i];
+        b3_compress(cv, m, gid, 64u, 11u);
+        uint ob = gid * 8u;
+        for (uint i = 0u; i < 8u; i++) leaves[ob + i] = cv[i];
+    } else {
+        /* Reduce 1024 GPU streams across `count` 32B leaves */
+        if (gid >= 1024u) return;
+        uint first = 1u;
+        for (uint idx = gid * 2u; idx + 1u < count; idx += 2048u) {
+            uint m[16];
+            uint b0 = idx * 8u, b1 = (idx + 1u) * 8u;
+            for (uint i = 0u; i < 8u; i++) { m[i] = leaves[b0 + i]; m[8u + i] = leaves[b1 + i]; }
+            uint fl = (first != 0u) ? 1u : 0u;
+            b3_compress(cv, m, gid, 64u, fl);
+            first = 0u;
+        }
+        uint ob = gid * 8u;
+        for (uint i = 0u; i < 8u; i++) roots[ob + i] = cv[i];
+    }
+}

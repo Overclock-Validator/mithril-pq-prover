@@ -1,0 +1,180 @@
+#version 450
+/*
+ * Four-Russians 8-Word Binius Bilinear Small-Field Matrix Kernel (v9):
+ *   - SoA LDS tables s_Tx[256], s_Ty[256], s_Tz[256], s_Tw[256] -> ZERO stride-4 bank conflicts!
+ *   - 256 threads = 8 Wave32s, 4 rows/wave, 1-entry-per-thread s_T build
+ *   - Double-step unrolled accumulation + clean 32-word batching
+ */
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint total_words;
+    uint wlo_count; /* 1024 */
+    uint whi_count;
+};
+
+layout(std430, binding = 0) readonly  buffer ABitsBuf { uint  A_bits[]; };
+layout(std430, binding = 1) readonly  buffer BBitsBuf { uint  B_bits[]; };
+layout(std430, binding = 2) readonly  buffer CBitsBuf { uint  C_bits[]; };
+layout(std430, binding = 3) readonly  buffer EqBuf    {
+    uvec4 eq_wlo[1024];
+    uvec4 eq_whi[2048];
+};
+layout(std430, binding = 4) writeonly buffer OutBuf   { uvec4 out_mv[]; };
+
+shared uint  s_rawA[64];
+shared uint  s_rawB[64];
+shared uint  s_rawC[64];
+shared uvec4 s_rawE[64];
+
+shared uint s_At[2][32];
+shared uint s_Bt[2][32];
+shared uint s_Ct[2][32];
+
+/* SoA 2x256 tables = 8 KB LDS -> 1 bank per read (4x fewer LDS bank conflicts!) */
+shared uint s_Tx[2][256];
+shared uint s_Ty[2][256];
+shared uint s_Tz[2][256];
+shared uint s_Tw[2][256];
+
+const uint RED4[16] = uint[16](
+    0x000u, 0x087u, 0x10Eu, 0x189u, 0x21Cu, 0x29Bu, 0x312u, 0x395u,
+    0x438u, 0x4BFu, 0x536u, 0x5B1u, 0x624u, 0x6A3u, 0x72Au, 0x7ADu
+);
+
+uvec4 gf_mulx(uvec4 a) {
+    uint c = a.w >> 31u;
+    return uvec4(
+        (a.x << 1u) ^ (c * 0x87u),
+        (a.y << 1u) | (a.x >> 31u),
+        (a.z << 1u) | (a.y >> 31u),
+        (a.w << 1u) | (a.z >> 31u)
+    );
+}
+
+uvec4 gf_mul(uvec4 a, uvec4 b) {
+    uvec4 a2 = gf_mulx(a);
+    uvec4 a4 = gf_mulx(a2);
+    uvec4 a8 = gf_mulx(a4);
+    uvec4 r = uvec4(0u);
+    for (int wi = 3; wi >= 0; wi--) {
+        int bw = int((wi == 3) ? b.w : ((wi == 2) ? b.z : ((wi == 1) ? b.y : b.x)));
+        for (int s = 28; s >= 0; s -= 4) {
+            uint top = r.w >> 28u;
+            r.w = (r.w << 4u) | (r.z >> 28u);
+            r.z = (r.z << 4u) | (r.y >> 28u);
+            r.y = (r.y << 4u) | (r.x >> 28u);
+            r.x = (r.x << 4u) ^ RED4[top];
+            uint m0 = uint(bitfieldExtract(bw, s,     1));
+            uint m1 = uint(bitfieldExtract(bw, s + 1, 1));
+            uint m2 = uint(bitfieldExtract(bw, s + 2, 1));
+            uint m3 = uint(bitfieldExtract(bw, s + 3, 1));
+            r ^= (a & uvec4(m0)) ^ (a2 & uvec4(m1)) ^ (a4 & uvec4(m2)) ^ (a8 & uvec4(m3));
+        }
+    }
+    return r;
+}
+
+uvec4 read_T(uint slot, uint idx) {
+    return uvec4(s_Tx[slot][idx], s_Ty[slot][idx], s_Tz[slot][idx], s_Tw[slot][idx]);
+}
+
+void main() {
+    uint lid    = gl_LocalInvocationID.x;
+    uint wgid   = gl_WorkGroupID.x;
+    uint v      = lid & 31u;
+    uint wave   = lid >> 5u; /* 0..7 */
+    uint u_base = wave * 4u;
+
+    uvec4 g0 = uvec4(0u), g1 = uvec4(0u), g2 = uvec4(0u), g3 = uvec4(0u);
+    uvec4 gv = uvec4(0u);
+
+    for (uint whi = wgid; whi < whi_count; whi += gl_NumWorkGroups.x) {
+        uvec4 t0 = uvec4(0u), t1 = uvec4(0u), t2 = uvec4(0u), t3 = uvec4(0u);
+        uvec4 tv = uvec4(0u);
+        uint base_w = whi * wlo_count;
+
+        for (uint chunk = 0u; chunk < wlo_count; chunk += 64u) {
+            if (lid < 64u) {
+                uint wi = base_w + chunk + lid;
+                s_rawA[lid] = A_bits[wi];
+                s_rawB[lid] = B_bits[wi];
+                s_rawC[lid] = C_bits[wi];
+                s_rawE[lid] = eq_wlo[chunk + lid];
+            }
+            barrier();
+
+            /* Process 2 groups (16 words) per barrier -> cuts barriers in half! */
+            for (uint gp = 0u; gp < 4u; gp++) {
+                uint gb0 = gp * 16u;
+                uint gb1 = gb0 + 8u;
+
+                /* Build slot 0 & slot 1 SoA tables (2 entries per thread) */
+                {
+                    uvec4 a0 = uvec4(0u), a1 = uvec4(0u);
+                    if ((lid & 0x01u) != 0u) { a0 ^= s_rawE[gb0 + 0u]; a1 ^= s_rawE[gb1 + 0u]; }
+                    if ((lid & 0x02u) != 0u) { a0 ^= s_rawE[gb0 + 1u]; a1 ^= s_rawE[gb1 + 1u]; }
+                    if ((lid & 0x04u) != 0u) { a0 ^= s_rawE[gb0 + 2u]; a1 ^= s_rawE[gb1 + 2u]; }
+                    if ((lid & 0x08u) != 0u) { a0 ^= s_rawE[gb0 + 3u]; a1 ^= s_rawE[gb1 + 3u]; }
+                    if ((lid & 0x10u) != 0u) { a0 ^= s_rawE[gb0 + 4u]; a1 ^= s_rawE[gb1 + 4u]; }
+                    if ((lid & 0x20u) != 0u) { a0 ^= s_rawE[gb0 + 5u]; a1 ^= s_rawE[gb1 + 5u]; }
+                    if ((lid & 0x40u) != 0u) { a0 ^= s_rawE[gb0 + 6u]; a1 ^= s_rawE[gb1 + 6u]; }
+                    if ((lid & 0x80u) != 0u) { a0 ^= s_rawE[gb0 + 7u]; a1 ^= s_rawE[gb1 + 7u]; }
+                    s_Tx[0][lid] = a0.x; s_Ty[0][lid] = a0.y; s_Tz[0][lid] = a0.z; s_Tw[0][lid] = a0.w;
+                    s_Tx[1][lid] = a1.x; s_Ty[1][lid] = a1.y; s_Tz[1][lid] = a1.z; s_Tw[1][lid] = a1.w;
+                }
+
+                /* Waves 0..5 transpose A0,B0,C0,A1,B1,C1 simultaneously in 1 step! */
+                if (wave < 6u) {
+                    uint sl = wave / 3u;
+                    uint kind = wave - sl * 3u;
+                    uint gb = gb0 + sl * 8u;
+                    uint m = 0u;
+                    if (kind == 0u) {
+                        for (uint k = 0u; k < 8u; k++) m |= ((s_rawA[gb + k] >> v) & 1u) << k;
+                        s_At[sl][v] = m;
+                    } else if (kind == 1u) {
+                        for (uint k = 0u; k < 8u; k++) m |= ((s_rawB[gb + k] >> v) & 1u) << k;
+                        s_Bt[sl][v] = m;
+                    } else {
+                        for (uint k = 0u; k < 8u; k++) m |= ((s_rawC[gb + k] >> v) & 1u) << k;
+                        s_Ct[sl][v] = m;
+                    }
+                }
+                barrier();
+
+                /* Accumulate 16 words across both slots! */
+                {
+                    uint bv0 = s_Bt[0][v];
+                    if (wave == 0u) tv ^= read_T(0u, s_Ct[0][v]);
+                    t0 ^= read_T(0u, s_At[0][u_base + 0u] & bv0);
+                    t1 ^= read_T(0u, s_At[0][u_base + 1u] & bv0);
+                    t2 ^= read_T(0u, s_At[0][u_base + 2u] & bv0);
+                    t3 ^= read_T(0u, s_At[0][u_base + 3u] & bv0);
+
+                    uint bv1 = s_Bt[1][v];
+                    if (wave == 0u) tv ^= read_T(1u, s_Ct[1][v]);
+                    t0 ^= read_T(1u, s_At[1][u_base + 0u] & bv1);
+                    t1 ^= read_T(1u, s_At[1][u_base + 1u] & bv1);
+                    t2 ^= read_T(1u, s_At[1][u_base + 2u] & bv1);
+                    t3 ^= read_T(1u, s_At[1][u_base + 3u] & bv1);
+                }
+                barrier();
+            }
+        }
+
+        uvec4 ehi = eq_whi[whi];
+        g0 ^= gf_mul(ehi, t0);
+        g1 ^= gf_mul(ehi, t1);
+        g2 ^= gf_mul(ehi, t2);
+        g3 ^= gf_mul(ehi, t3);
+        if (wave == 0u) gv ^= gf_mul(ehi, tv);
+    }
+
+    uint ob = wgid * 1056u;
+    out_mv[ob + (u_base + 0u) * 32u + v] = g0;
+    out_mv[ob + (u_base + 1u) * 32u + v] = g1;
+    out_mv[ob + (u_base + 2u) * 32u + v] = g2;
+    out_mv[ob + (u_base + 3u) * 32u + v] = g3;
+    if (wave == 0u) out_mv[ob + 1024u + v] = gv;
+}

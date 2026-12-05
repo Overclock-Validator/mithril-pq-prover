@@ -1,0 +1,221 @@
+#version 450
+/*
+ * GPU Binary-Field Witness Generator for 32-Byte Keyed BLAKE3 Compressions
+ * (Exact PoH-WOTS+C chain-step primitive!)
+ *
+ * Each thread executes ONE full 7-round 32B BLAKE3 compression (m[8..15] == 0,
+ * 280 32-bit additions = 280 * 31 = 8,680 degree-2 GF(2) adder gates!) and
+ * packs ALL 8,680 (A, B, C) constraint bit-triples into packed uint32 arrays.
+ *
+ * Exact GF(2) degree-2 adder constraint for s = x + y (mod 2^32):
+ *   c[0] = 0; for b = 0..30:
+ *     A_b = x_b ^ c_b
+ *     B_b = y_b ^ c_b
+ *     C_b = c_b ^ c_{b+1}
+ *   where c_{b+1} = (x_b & y_b) ^ (c_b & (x_b ^ y_b))
+ *   => A_b * B_b ^ C_b == 0 in GF(2)!!
+ *
+ * Notice ALL 31 bits of (A, B, C) for one 32-bit addition fit in ONE uint32 word
+ * (bit 31 = 0, padded cleanly to 32 bits = 280 uint32 words per compression)!
+ * -> 280 * 32 = 8,960 constraints per BLAKE3 compression!
+ * -> 32-bit aligned, ZERO bit-shifting across word boundaries, 96.9% dense!
+ */
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint num_comps;
+    uint total_words; /* 2^(k-5): total uint32 words in each of A, B, C */
+    uint tamper_word; /* 0xFFFFFFFF = no tamper; otherwise flip bit 0 of C[tamper_word] */
+};
+
+/* Input: per compression: cv[8] + m[8] = 16 uint32s */
+layout(std430, binding = 0) readonly  buffer InBuf  { uint in_data[];  };
+/* Output: 16B (4 uint32) BLAKE3 digest per compression */
+layout(std430, binding = 1) writeonly buffer OutBuf { uint out_hash[]; };
+/* Output: packed 1-bit GF(2) witness polynomials A, B, C (uint32 = 32 constraints) */
+layout(std430, binding = 2) writeonly buffer ABuf   { uint A_bits[];   };
+layout(std430, binding = 3) writeonly buffer BBuf   { uint B_bits[];   };
+layout(std430, binding = 4) writeonly buffer CBuf   { uint C_bits[];   };
+
+uint rotr32(uint x, uint n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+/* Emit 31 adder constraints (bit 31 = 0) for s = x + y into A_bits/B_bits/C_bits */
+uint add_emit(uint x, uint y, inout uint wptr) {
+    uint s = x + y;
+    /* Exact carry vector into each bit position:
+     * Since s = x ^ y ^ c, we have c = s ^ x ^ y!! (1 single instruction!!)
+     * c_b = bit b of c (with c_0 = 0 guaranteed!).
+     * c_{b+1} = bit b of (c >> 1) for b=0..30 (bit 31 carry-out masked off!). */
+    uint c = s ^ x ^ y;
+    uint c_next = c >> 1u;
+    uint mask31 = 0x7FFFFFFFu;
+    uint A = (x ^ c) & mask31;
+    uint B = (y ^ c) & mask31;
+    uint C = (c ^ c_next) & mask31;
+    /* Wait: for b = 30, bit 30 of c_next is bit 31 of c, which IS c_31!
+     * Check: c = (c_31 .. c_1, c_0=0), so c >> 1 = (0, c_31 .. c_1)!
+     * Bit b (0..30) of (c >> 1) IS EXACTLY c_{b+1}!!
+     * And bit 31 of A, B, C is 0, so A*B^C == 0 for ALL 32 bits! */
+    A_bits[wptr] = A;
+    B_bits[wptr] = B;
+    C_bits[wptr] = (wptr == tamper_word) ? (C ^ 1u) : C;
+    wptr++;
+    return s;
+}
+
+void g_ff(inout uint a, inout uint b, inout uint c, inout uint d, uint mx, uint my, inout uint wp) {
+    a = add_emit(a, b, wp);
+    a = add_emit(a, mx, wp);
+    d = rotr32(d ^ a, 16u);
+    c = add_emit(c, d, wp);
+    b = rotr32(b ^ c, 12u);
+    a = add_emit(a, b, wp);
+    a = add_emit(a, my, wp);
+    d = rotr32(d ^ a, 8u);
+    c = add_emit(c, d, wp);
+    b = rotr32(b ^ c, 7u);
+}
+
+void g_fz(inout uint a, inout uint b, inout uint c, inout uint d, uint mx, inout uint wp) {
+    a = add_emit(a, b, wp);
+    a = add_emit(a, mx, wp);
+    d = rotr32(d ^ a, 16u);
+    c = add_emit(c, d, wp);
+    b = rotr32(b ^ c, 12u);
+    a = add_emit(a, b, wp);
+    d = rotr32(d ^ a, 8u);
+    c = add_emit(c, d, wp);
+    b = rotr32(b ^ c, 7u);
+}
+
+void g_zf(inout uint a, inout uint b, inout uint c, inout uint d, uint my, inout uint wp) {
+    a = add_emit(a, b, wp);
+    d = rotr32(d ^ a, 16u);
+    c = add_emit(c, d, wp);
+    b = rotr32(b ^ c, 12u);
+    a = add_emit(a, b, wp);
+    a = add_emit(a, my, wp);
+    d = rotr32(d ^ a, 8u);
+    c = add_emit(c, d, wp);
+    b = rotr32(b ^ c, 7u);
+}
+
+void g_zz(inout uint a, inout uint b, inout uint c, inout uint d, inout uint wp) {
+    a = add_emit(a, b, wp);
+    d = rotr32(d ^ a, 16u);
+    c = add_emit(c, d, wp);
+    b = rotr32(b ^ c, 12u);
+    a = add_emit(a, b, wp);
+    d = rotr32(d ^ a, 8u);
+    c = add_emit(c, d, wp);
+    b = rotr32(b ^ c, 7u);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= num_comps) return;
+
+    if (gid == num_comps - 1u) {
+        uint pad_start = num_comps * 280u;
+        for (uint p = pad_start; p < total_words; p++) {
+            A_bits[p] = 0u;
+            B_bits[p] = 0u;
+            C_bits[p] = 0u;
+        }
+    }
+
+    uint ib = gid * 16u;
+    uint v0 = in_data[ib + 0u], v1 = in_data[ib + 1u], v2 = in_data[ib + 2u], v3 = in_data[ib + 3u];
+    uint v4 = in_data[ib + 4u], v5 = in_data[ib + 5u], v6 = in_data[ib + 6u], v7 = in_data[ib + 7u];
+    uint m0 = in_data[ib + 8u], m1 = in_data[ib + 9u], m2 = in_data[ib + 10u], m3 = in_data[ib + 11u];
+    uint m4 = in_data[ib + 12u], m5 = in_data[ib + 13u], m6 = in_data[ib + 14u], m7 = in_data[ib + 15u];
+
+    uint v8  = 0x6A09E667u;
+    uint v9  = 0xBB67AE85u;
+    uint v10 = 0x3C6EF372u;
+    uint v11 = 0xA54FF53Au;
+    uint v12 = 0u;
+    uint v13 = 0u;
+    uint v14 = 32u;
+    uint v15 = 27u; /* KEYED_HASH | CHUNK_START | CHUNK_END | ROOT */
+
+    uint wp = gid * 280u;
+
+    /* Round 0 */
+    g_ff(v0, v4, v8,  v12, m0, m1, wp);
+    g_ff(v1, v5, v9,  v13, m2, m3, wp);
+    g_ff(v2, v6, v10, v14, m4, m5, wp);
+    g_ff(v3, v7, v11, v15, m6, m7, wp);
+    g_zz(v0, v5, v10, v15, wp);
+    g_zz(v1, v6, v11, v12, wp);
+    g_zz(v2, v7, v8,  v13, wp);
+    g_zz(v3, v4, v9,  v14, wp);
+
+    /* Round 1 */
+    g_ff(v0, v4, v8,  v12, m2, m6, wp);
+    g_fz(v1, v5, v9,  v13, m3, wp);
+    g_ff(v2, v6, v10, v14, m7, m0, wp);
+    g_fz(v3, v7, v11, v15, m4, wp);
+    g_fz(v0, v5, v10, v15, m1, wp);
+    g_zf(v1, v6, v11, v12, m5, wp);
+    g_zz(v2, v7, v8,  v13, wp);
+    g_zz(v3, v4, v9,  v14, wp);
+
+    /* Round 2 */
+    g_ff(v0, v4, v8,  v12, m3, m4, wp);
+    g_zz(v1, v5, v9,  v13, wp);
+    g_zf(v2, v6, v10, v14, m2, wp);
+    g_fz(v3, v7, v11, v15, m7, wp);
+    g_ff(v0, v5, v10, v15, m6, m5, wp);
+    g_zf(v1, v6, v11, v12, m0, wp);
+    g_zz(v2, v7, v8,  v13, wp);
+    g_zf(v3, v4, v9,  v14, m1, wp);
+
+    /* Round 3 */
+    g_zf(v0, v4, v8,  v12, m7, wp);
+    g_zz(v1, v5, v9,  v13, wp);
+    g_zf(v2, v6, v10, v14, m3, wp);
+    g_zz(v3, v7, v11, v15, wp);
+    g_ff(v0, v5, v10, v15, m4, m0, wp);
+    g_zf(v1, v6, v11, v12, m2, wp);
+    g_fz(v2, v7, v8,  v13, m5, wp);
+    g_ff(v3, v4, v9,  v14, m1, m6, wp);
+
+    /* Round 4 */
+    g_zz(v0, v4, v8,  v12, wp);
+    g_zz(v1, v5, v9,  v13, wp);
+    g_zz(v2, v6, v10, v14, wp);
+    g_zz(v3, v7, v11, v15, wp);
+    g_ff(v0, v5, v10, v15, m7, m2, wp);
+    g_ff(v1, v6, v11, v12, m5, m3, wp);
+    g_ff(v2, v7, v8,  v13, m0, m1, wp);
+    g_ff(v3, v4, v9,  v14, m6, m4, wp);
+
+    /* Round 5 */
+    g_zz(v0, v4, v8,  v12, wp);
+    g_zf(v1, v5, v9,  v13, m5, wp);
+    g_zz(v2, v6, v10, v14, wp);
+    g_zf(v3, v7, v11, v15, m1, wp);
+    g_zf(v0, v5, v10, v15, m3, wp);
+    g_fz(v1, v6, v11, v12, m0, wp);
+    g_ff(v2, v7, v8,  v13, m2, m6, wp);
+    g_ff(v3, v4, v9,  v14, m4, m7, wp);
+
+    /* Round 6 */
+    g_zz(v0, v4, v8,  v12, wp);
+    g_ff(v1, v5, v9,  v13, m5, m0, wp);
+    g_fz(v2, v6, v10, v14, m1, wp);
+    g_zf(v3, v7, v11, v15, m6, wp);
+    g_zz(v0, v5, v10, v15, wp);
+    g_fz(v1, v6, v11, v12, m2, wp);
+    g_ff(v2, v7, v8,  v13, m3, m4, wp);
+    g_fz(v3, v4, v9,  v14, m7, wp);
+
+    uint ob = gid * 4u;
+    out_hash[ob + 0u] = v0 ^ v8;
+    out_hash[ob + 1u] = v1 ^ v9;
+    out_hash[ob + 2u] = v2 ^ v10;
+    out_hash[ob + 3u] = v3 ^ v11;
+}
