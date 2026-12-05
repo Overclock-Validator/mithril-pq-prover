@@ -26,6 +26,10 @@ cmp "$build_dir/mithril_rs32.bin" rs32_fixtures/mithril_rs16_8k_indep_radix448.b
 - The C test passed 16 protocol-profile and wire-format checks and its Merkle parent domain-separation check. The Python harness agreed with the independent BLAKE3 library in 96 cases. The wallet state-machine suite passed all eight checks using stubbed WOTS signing and verification.
 - Lean 4.19.0 built the default library. The supplied axiom audit inspected 14 declarations. Checking `PohWotsPQ/MithrilOptIdentities.lean` separately also succeeded.
 
+## Ryzen CPU benchmarks
+
+The [Ryzen 7 9700X benchmark report](benchmarks/ryzen-9700x/README.md) compares the reference and optimized RS32 and wide-leaf provers. It includes proving and verification latency, per-stage changes, process RSS, raw observations, and reproduction commands.
+
 ## Snapshot coverage
 
 The [CPU status notes](MITHRIL_STATUS_AND_DIRECTIONS.md) report historical Ryzen 9 9950X timings. The [checkpoint manifest](AUDIT_AND_CHECKPOINT_MANIFEST.md) and [roadmap](MITHRIL_STATUS_AND_ROADMAP.md) cover additional artifacts. Three C++ tests under `tests/` require headers from a separate `cuda/` tree absent from this snapshot. The `cuda-ghash/` suite includes its own kernels, but its Rust vector generators are also absent. Some Lean modules named in the historical notes belong to other checkpoints. GPU execution and historical throughput figures were outside the publication checks.
