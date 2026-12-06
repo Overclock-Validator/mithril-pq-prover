@@ -22,11 +22,22 @@ cmp "$build_dir/mithril_rs32.bin" rs32_fixtures/mithril_rs16_8k_indep_radix448.b
 
 The [16K verifier investigation](benchmarks/verifier-16k/README.md) measures the effect of the preceding prover on core frequency and tests the updated arithmetic. The [dense O1 experiment](experiments/o1/README.md) includes the CPU parity path and the CUDA fixture check.
 
+## Pruned-W4 signature witnesses
+
+The host pipeline generates deterministic signed fixtures, verifies each signature, and packs 87 permutation inputs per signer. A serial audit regenerates the canonical witness and checks padding. The independent-permutation RS32 proof covers the hash rows. A proof of batch authorization would also need to bind the required signer list and signature wiring.
+
+```sh
+gcc -O3 -Wall -Wextra -Werror -I. experiments/mithril_sig_pipeline.c -o pipeline -pthread -lm
+./pipeline --nt=8 --n=16384
+```
+
+Use `--export-dir=DIR` with an existing directory to save the padded witness. The driver reports signature and witness bytes. [Ryzen timings and reproduction](benchmarks/pruned-w4/README.md)
+
 ## Reproduced checks
 
 - On a Ryzen 7 9700X, the two 8K outputs and the fixture shared SHA-256 `3f5b0b03d3fa2b35fbeaba549605bb4dbbc68ca6e72214252005fcbf12e29874` (247,804 bytes). Each prover passed seven tamper checks. The reference verifier accepted the optimized proof and all five standard fixtures (8K, 16K, 64K, and 262K Radix448, plus 262K seven-round).
 - The C test passed 16 protocol-profile and wire-format checks and its Merkle parent domain-separation check. The Python harness agreed with the independent BLAKE3 library in 96 cases. The wallet state-machine suite passed all eight checks using stubbed WOTS signing and verification.
-- Lean 4.19.0 built the default library. The supplied axiom audit inspected 14 declarations. Checking `PohWotsPQ/MithrilOptIdentities.lean` separately also succeeded.
+- Lean 4.19.0 built the default library. The axiom audit inspected 38 selected declarations, including the coordinate form of conjugation, butterfly and fold equations, and conditional signer-list invariants.
 
 ## Ryzen CPU benchmarks
 

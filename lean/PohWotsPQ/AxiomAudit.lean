@@ -1,8 +1,11 @@
 import PohWotsPQ.GrostlSbox
 import PohWotsPQ.PohAntiReuse
 import PohWotsPQ.StarkVerifierSpec
+import PohWotsPQ.MithrilOptIdentities
+import PohWotsPQ.MithrilGpuAndWiringProofs
+import PohWotsPQ.PrunedW4AndNttProofs
 
--- Exhaustive `#print axioms` audit across all mechanized theorems in PohWotsPQ
+-- Inspect the transitive axioms of the selected declarations.
 #print axioms PohWotsPQ.StarkVerifierSpec.gruen_q1_recovery
 #print axioms PohWotsPQ.StarkVerifierSpec.char2_eq_sq_sum_one
 #print axioms PohWotsPQ.StarkVerifierSpec.char2_sbox_linear_expansion_2
@@ -17,3 +20,27 @@ import PohWotsPQ.StarkVerifierSpec
 #print axioms PohWotsPQ.PohAntiReuse.no_leaf_reuse
 #print axioms PohWotsPQ.GrostlSbox.sbox_constraint_iff_inv
 #print axioms PohWotsPQ.GrostlSbox.grostlSbox_injective
+#print axioms MithrilOptIdentities.gf128_mul_tau_fast_eq
+#print axioms MithrilOptIdentities.sc_recover_s1
+#print axioms MithrilOptIdentities.sc_fast_claim_update_eq
+#print axioms MithrilOptIdentities.gf256_mul_pre_eq
+#print axioms MithrilOptIdentities.selective_replay_store_skip
+#print axioms MithrilOptIdentities.o1_and_popc_parity_eq
+#print axioms PohWotsPQ.MithrilGpuAndWiringProofs.rs32_upper_f16_decouple
+#print axioms PohWotsPQ.MithrilGpuAndWiringProofs.rs32_fused_4coset_slot_compact
+#print axioms PohWotsPQ.MithrilGpuAndWiringProofs.karatsuba_char2_eq
+#print axioms PohWotsPQ.MithrilGpuAndWiringProofs.gf256_karatsuba_outer_eq
+#print axioms PohWotsPQ.MithrilGpuAndWiringProofs.gpuReduce_eq_two_chunk64
+#print axioms PohWotsPQ.MithrilGpuAndWiringProofs.gpuReduce_zero_high_bits
+#print axioms PohWotsPQ.MithrilGpuAndWiringProofs.xorList_map_xor
+#print axioms PohWotsPQ.MithrilGpuAndWiringProofs.pw4_ternary_frontier_size
+#print axioms PohWotsPQ.MithrilGpuAndWiringProofs.pw4_exact_perm_and_edge_counts
+#print axioms PohWotsPQ.PrunedW4AndNttProofs.constant_sum_antichain
+#print axioms PohWotsPQ.PrunedW4AndNttProofs.additive_ntt_bfly_eval_eq
+#print axioms PohWotsPQ.PrunedW4AndNttProofs.fri_fold_recovers_coeffs
+#print axioms PohWotsPQ.PrunedW4AndNttProofs.fri_fold_inverts_ntt_bfly
+#print axioms PohWotsPQ.PrunedW4AndNttProofs.pw4_348_lane_partition
+#print axioms PohWotsPQ.PrunedW4AndNttProofs.batch_signer_coverage_sound
+#print axioms PohWotsPQ.PrunedW4AndNttProofs.batch_nodup_wallet_leaf
+#print axioms MithrilOptIdentities.frobenius128_conjugate_eq
+#print axioms MithrilOptIdentities.frobenius128_involutive
