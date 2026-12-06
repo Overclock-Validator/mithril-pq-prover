@@ -90,7 +90,7 @@ static gf128_t g_m_map_x[256], g_m_map_V[256];
 static gf128_t g_m_b1_sq[8], g_m_b1_sr[8], g_m_b2_sr[8], g_m_a5_sr;
 static gf128_t g_m_beta_dual[128], g_m_blo_m127[128];
 static p1_fe_t g_m_bhi_m127[128];
-static p1_frob_lut_t g_m_frob_seek8[8], g_m_frob_seek16[16], g_m_frob_sq1;
+static p1_frob_lut_t g_m_frob_seek8[8], g_m_frob_seek16[16];
 
 /* GF(2^32) extension element u (u^2 + u = mu = iota16(0x2000)) & 4-limb E basis */
 static gf128_t g_b32_mu, g_b32_u;
@@ -119,9 +119,7 @@ static inline gf128_t gf128_pow2k(gf128_t a, int k) {
     for (int i = 0; i < k; i++) a = gf128_sq(a);
     return a;
 }
-static inline p1_fe_t m_sigma_pow(p1_fe_t a, int k) {
-    k &= 255; for (int i = 0; i < k; i++) a = p1_sq(a); return a;
-}
+#include "mithril_frobenius.h"
 static inline int m_gf128_trace(gf128_t a) {
     gf128_t s = a, c = a; for (int i = 1; i < 128; i++) { c = gf128_sq(c); s = gf128_add(s, c); }
     return (int)(s.w[0] & 1u);
@@ -390,7 +388,6 @@ static int rs32_init_all_tables(void) {
     }
     for (int tid = 0; tid < 8;  tid++) m_build_single_frob_lut(129 + 16 * tid, &g_m_frob_seek8[tid]);
     for (int tid = 0; tid < 16; tid++) m_build_single_frob_lut(129 +  8 * tid, &g_m_frob_seek16[tid]);
-    m_build_single_frob_lut(1, &g_m_frob_sq1);
 
     /* 3. GF(2^32) extension u: u^2 + u = mu in F with Tr_{F/GF(2)}(mu) = 1 */
     uint16_t mu16 = 0;
@@ -1830,6 +1827,10 @@ static inline void m_mul_accum_64(const p1_fe_t tmp[64], __m512i ehl, __m512i eh
     }
 }
 
+#ifdef MITHRIL_O1_PARITY
+#include "o1/dense_cpu.h"
+#endif
+
 typedef struct {
     int            wl_mode;
     const uint8_t *polys[N_POLYS];
@@ -1839,6 +1840,9 @@ typedef struct {
     const p1_fe_t *W_link_O;    /* [512] full (wl=1,2) or lo32 (wl=3) */
     const p1_fe_t *eq_hh_z, *eq_lM0, *eq_lM1, *eq_lO;
     p1_fe_t        partial_s[MAX_WORKERS][128];
+#ifdef MITHRIL_O1_PARITY
+    o1_row_bits packed_weights[256];
+#endif
 } m_o1_ctx_t;
 
 static void m_o1_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
@@ -1853,11 +1857,15 @@ static void m_o1_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
         __m512i ehl = gf128_bcast_x4(ctx->eq_hh_z[hh].lo), ehh = gf128_bcast_x4(ctx->eq_hh_z[hh].hi);
         uint32_t v_base = hh << 11;
         for (int half = 0; half < 2; half++) {
+#ifdef MITHRIL_O1_PARITY
+            o1_project_half(ctx->polys, hh, half, ctx->packed_weights, tmp);
+#else
             memset(bkt, 0, sizeof(bkt));
             for (int m = 0; m < N_POLYS; m++)
                 m_bkt_accum_512((const uint64_t *)ctx->polys[m] + (size_t)v_base*2u + (size_t)half,
                                 (const __m256i *)(ctx->W_az + (size_t)m * 2048u), 2048u, bkt);
             for (int b = 0; b < 8; b++) m_collapse_256_fast(bkt[b], &tmp[b * 8]);
+#endif
             m_mul_accum_64(tmp, ehl, ehh, ps + half * 64);
 
             if (ctx->wl_mode != 0) {
@@ -1926,7 +1934,7 @@ static void m_pk_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
         p1_fe_t sg = m_dot_fe_base_128(cgl, cgh, g_m_beta_dual);
         p1_fe_t sd = m_dot_fe_base_128(cdl, cdh, g_beta);
         ctx->s_g[k] = sg; ctx->p_k[k] = p1_mul(sg, sd);
-        if (step + 1 < s1) { m_apply_frob_128(cgl, cgh, &g_m_frob_sq1); m_apply_frob_128(cdl, cdh, &g_m_frob_sq1); }
+        if (step + 1 < s1) { m_square_128(cgl, cgh); m_square_128(cdl, cdh); }
     }
 }
 
@@ -2141,6 +2149,8 @@ typedef struct {
     p1_fe_t W_link_M0[512], W_link_M1[512], W_link_O[512];
 } m_s4_weights_t;
 
+#include "mithril_dense_weights.h"
+
 static void m_build_s4_weights(
     int wl_mode, p1_fe_t eta, p1_fe_t kappa_l, p1_fe_t tau_l,
     const p1_fe_t gam[N_ROUNDS], const p1_fe_t a_j[N_ROUNDS],
@@ -2171,20 +2181,6 @@ static void m_build_s4_weights(
         if (j + 1 < N_ROUNDS) W->c_msr_r[j + 1] = p1_mul_base(tWj[j + 1], g_m_theta);
     }
 
-    for (int s = 0; s < 12; s++) {
-        p1_fe_t bd_z[8], bm_z[8], bd_r[8], bs_r[8];
-        for (int b = 0; b < 8; b++) {
-            bd_z[b] = p1_add(p1_mul_base(W->c_b1_z[s], IOTA16_BASIS[b]),
-                             p1_add(p1_mul_base(W->c_b1sq_z[s], g_m_b1_sq[b]), p1_mul_base(W->c_b1sr_z[s], g_m_b1_sr[b])));
-            bm_z[b] = p1_mul_base(W->c_m1_z[s], g_omega_tilde[b]);
-            bd_r[b] = p1_add(p1_mul_base(W->c_b1_r[s], IOTA16_BASIS[b]), p1_mul_base(W->c_b1sr_r[s], g_m_b1_sr[b]));
-            bs_r[b] = p1_mul_base(W->c_msr_r[s], g_m_b2_sr[b]);
-        }
-        for (int c = 0; c < 64; c++) for (int b = 0; b < 8; b++) {
-            W->az_scb[s][c][b] = p1_add(p1_mul(W->eq_c[c], bd_z[b]), p1_mul(W->W_mix[c], bm_z[b]));
-            W->ar_scb[s][c][b] = p1_add(p1_mul(W->eq_c[c], bd_r[b]), p1_mul(W->W_mix_sr[c], bs_r[b]));
-        }
-    }
 
     if (wl_mode != 0) {
         int log_grp = P1_LOG_HH - 4; /* 2 at 8K, 3 at 16K, 5 at 64K, 7 at 262K */
@@ -2745,6 +2741,7 @@ static size_t rs32_prove(
     m_s4_weights_t *W = (m_s4_weights_t *)p1_alloc64(sizeof(m_s4_weights_t));
     p1_fe_t pub_const, w_pub_unsc;
     m_build_s4_weights(wl_mode, eta, kappa_l, tau_l, gam, pf->U_claim, K_carry, z_zc, r_zc, W, &pub_const, &w_pub_unsc);
+    m_build_dense_weights(W);
     p1_fe_t *W_az  = (p1_fe_t *)p1_alloc64((size_t)(N_POLYS * 2048u) * sizeof(p1_fe_t));
     gf128_t *Wpr_l = (gf128_t *)p1_alloc64((size_t)(N_POLYS * 2048u) * sizeof(gf128_t));
     gf128_t *Wpr_h = (gf128_t *)p1_alloc64((size_t)(N_POLYS * 2048u) * sizeof(gf128_t));
@@ -2770,6 +2767,9 @@ static size_t rs32_prove(
     o1c->wl_mode = wl_mode; for (int p=0;p<N_POLYS;p++) o1c->polys[p]=m->polys[p];
     o1c->W_az = W_az; o1c->W_link_M0 = W->W_link_M0; o1c->W_link_M1 = W->W_link_M1; o1c->W_link_O = W->W_link_O;
     o1c->eq_hh_z = W->eq_hh_z; o1c->eq_lM0 = W->eq_lM0; o1c->eq_lM1 = W->eq_lM1; o1c->eq_lO = W->eq_lO;
+#ifdef MITHRIL_O1_PARITY
+    o1_pack_weights(W_az, o1c->packed_weights);
+#endif
     pool_run(pool, m_o1_worker, o1c);
     p1_fe_t d_part[128], ep10 = p1_one();
     for (int k = 0; k < 10; k++) ep10 = p1_mul(ep10, eta);
@@ -3128,7 +3128,7 @@ static int rs32_verify_lossless(
         for (int step = 0; step < 128; step++) {
             int k = 127 - step;
             M_k[k] = p1_mul(c_coeff[k], m_dot_fe_base_128(cgl, cgh, g_m_beta_dual));
-            if (step + 1 < 128) m_apply_frob_128(cgl, cgh, &g_m_frob_sq1);
+            if (step + 1 < 128) m_square_128(cgl, cgh);
         }
     }
     p1_fe_t z_open[LOG_OUTER];
