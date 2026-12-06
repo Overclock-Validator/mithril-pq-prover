@@ -20,6 +20,8 @@ cmp "$build_dir/mithril_rs32.bin" rs32_fixtures/mithril_rs16_8k_indep_radix448.b
 "$build_dir/mithril_rs32" --nt=1 --wl=0 --verify-proof="$build_dir/mithril_rs32_opt.bin"
 ```
 
+The [16K verifier investigation](benchmarks/verifier-16k/README.md) measures the effect of the preceding prover on core frequency and tests the updated arithmetic. The [dense O1 experiment](experiments/o1/README.md) includes the CPU parity path and the CUDA fixture check.
+
 ## Reproduced checks
 
 - On a Ryzen 7 9700X, the two 8K outputs and the fixture shared SHA-256 `3f5b0b03d3fa2b35fbeaba549605bb4dbbc68ca6e72214252005fcbf12e29874` (247,804 bytes). Each prover passed seven tamper checks. The reference verifier accepted the optimized proof and all five standard fixtures (8K, 16K, 64K, and 262K Radix448, plus 262K seven-round).
