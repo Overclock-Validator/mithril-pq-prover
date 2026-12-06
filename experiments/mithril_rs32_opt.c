@@ -101,6 +101,8 @@ static gf128_t g_b32_mu, g_b32_u;
 static gf128_t g_b32_eta[4];            /* 4 B-basis elements of E = GF(2^128) */
 static gf128_t g_b32_ebasis[128];       /* bit (r*32 + hi*16 + b) -> eta[r] * (hi?u:1) * IOTA16_BASIS[b] */
 static gf128_t g_b32_byte_to_e[16][256];/* byte idx in canonical 16B B-limb word -> gf128_t */
+/* Nibble tables for the g_beta to B-limb linear map, in SIMD lookup order. */
+static __m512i g_pack_lo[16][4], g_pack_hi[16][4];
 static uint8_t g_gbeta_to_blimb[16][256][16]; /* byte idx in g_beta word -> 16B B-limb XOR contrib */
 static uint8_t g_blimb_to_gbeta[16][256][16]; /* exact inverse */
 
@@ -459,6 +461,11 @@ static int rs32_init_all_tables(void) {
                 for (int o = 0; o < 16; o++) g_gbeta_to_blimb[bi][v][o] ^= gb_bit_to_bl[bi*8 + bit][o];
         }
     }
+    for (int bi = 0; bi < 16; bi++) {
+        gf128_t bits[8];
+        memcpy(bits, &gb_bit_to_bl[8 * bi], sizeof(bits));
+        build_vpshufb_byte_row(bits, g_pack_lo[bi], g_pack_hi[bi]);
+    }
     /* Self-test g_beta -> B-limb -> gf128_t on 512 random words */
     uint64_t st_rng = 0x123456789ABCDEF0ULL;
     for (int t = 0; t < 512; t++) {
@@ -572,39 +579,45 @@ static int rs32_init_all_tables(void) {
  *   pl_lo0[p], pl_lo1[p], pl_hi0[p], pl_hi1[p].
  * Total coeff memory = 3 * 4 * 32 * N_K = 384 * N_K B (= 192 MiB at 262K). */
 typedef struct {
-    const uint8_t *polys[N_POLYS];
-    __m256i       *lo0[N_POLYS], *lo1[N_POLYS], *hi0[N_POLYS], *hi1[N_POLYS];
+    uint8_t *const *polys;
+    __m256i *const *lo0, *const *lo1, *const *hi0, *const *hi1;
 } rs32_pack_ctx_t;
 
 static void rs32_pack_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
     (void)scr;
     rs32_pack_ctx_t *ctx = (rs32_pack_ctx_t *)vctx;
-    uint32_t per = N_K / (uint32_t)nt;
-    uint32_t k0 = (uint32_t)tid * per, k1 = (tid == nt - 1) ? N_K : k0 + per;
+    /* A pair of points holds sixteen 128-bit input words. Each pair is
+     * wholly within a slab, including when threads split unevenly. */
+    uint32_t pair_count = N_K / 2;
+    uint32_t first = (uint64_t)pair_count * (unsigned)tid / (unsigned)nt;
+    uint32_t end = (uint64_t)pair_count * (unsigned)(tid + 1) / (unsigned)nt;
+    const __m512i gather = _mm512_setr_epi32(0,4,8,12,16,20,24,28,0,4,8,12,16,20,24,28);
     for (int p = 0; p < N_POLYS; p++) {
-        const uint8_t *src = ctx->polys[p];
-        uint8_t *d0 = (uint8_t *)ctx->lo0[p], *d1 = (uint8_t *)ctx->lo1[p];
-        uint8_t *d2 = (uint8_t *)ctx->hi0[p], *d3 = (uint8_t *)ctx->hi1[p];
-        for (uint32_t k = k0; k < k1; k++) {
-            size_t k_idx = (size_t)(k >> RS32_SLAB_B) * RS32_SLAB_STRIDE + (size_t)(k & (RS32_SLAB_PTS - 1u));
-            uint8_t *p0 = d0 + k_idx * 32u, *p1 = d1 + k_idx * 32u;
-            uint8_t *p2 = d2 + k_idx * 32u, *p3 = d3 + k_idx * 32u;
-            for (uint32_t lane = 0; lane < 8u; lane++) {
-                const uint8_t *w = src + (((size_t)k << 3) | lane) * 16u;
-                uint64_t bl0 = 0, bl1 = 0;
-                for (int bi = 0; bi < 16; bi++) {
-                    uint64_t t0, t1;
-                    memcpy(&t0, g_gbeta_to_blimb[bi][w[bi]], 8);
-                    memcpy(&t1, g_gbeta_to_blimb[bi][w[bi]] + 8, 8);
-                    bl0 ^= t0; bl1 ^= t1;
-                }
-                uint32_t v0 = (uint32_t)bl0, v1 = (uint32_t)(bl0 >> 32);
-                uint32_t v2 = (uint32_t)bl1, v3 = (uint32_t)(bl1 >> 32);
-                memcpy(p0 + lane * 4u, &v0, 4); memcpy(p1 + lane * 4u, &v1, 4);
-                memcpy(p2 + lane * 4u, &v2, 4); memcpy(p3 + lane * 4u, &v3, 4);
+        for (uint32_t pair = first; pair < end; pair++) {
+            uint32_t k = 2 * pair;
+            size_t slot = (size_t)(k >> RS32_SLAB_B) * RS32_SLAB_STRIDE + (k & (RS32_SLAB_PTS - 1u));
+            const uint8_t *words = ctx->polys[p] + (size_t)pair * 256;
+            __m512i input[4], out[4];
+            for (int j = 0; j < 4; j++)
+                input[j] = _mm512_load_si512(words + 64*j);
+            apply_vpshufb_16x_zmm4(input, g_pack_lo, g_pack_hi, out);
+            __m256i *limbs[4] = {ctx->lo0[p], ctx->lo1[p], ctx->hi0[p], ctx->hi1[p]};
+            for (int limb = 0; limb < 4; limb++) {
+                __m512i indices = _mm512_add_epi32(gather, _mm512_set1_epi32(limb));
+                __m512i low = _mm512_permutex2var_epi32(out[0], indices, out[1]);
+                __m512i high = _mm512_permutex2var_epi32(out[2], indices, out[3]);
+                __m512i values = _mm512_shuffle_i64x2(low, high, 0x44);
+#if P1_LOG_HASHES == 18
+                _mm512_stream_si512((__m512i *)(limbs[limb] + slot), values);
+#else
+                _mm512_store_si512(limbs[limb] + slot, values);
+#endif
             }
         }
     }
+#if P1_LOG_HASHES == 18
+    _mm_sfence();
+#endif
 }
 
 /* Standard single-chunk BLAKE3 for 768 B leaf0 (12 x 64 B blocks, < 1024 B!) */
@@ -2743,14 +2756,33 @@ static size_t rs32_serialize_lossless(
 typedef struct { double s1, s2_pack, s2_enc, s2, s3a, s4, s5_f0, s5_fri, s5_replay, s5, ser, total; } rs32_prof_t;
 typedef struct { double dec_zc, rs_frob, fri_mp, total; } rs32_vprof_t;
 
-static void rs32_commit_tree0(ccd_pool_t *pool, rs32_mem_t *m, int use_uniform, uint8_t root_out[32], double *t_pack, double *t_enc) {
+static rs32_pack_ctx_t rs32_pack_context(rs32_mem_t *m) {
+    return (rs32_pack_ctx_t){ m->polys, m->src_lo0, m->src_lo1, m->src_hi0, m->src_hi1 };
+}
+
+typedef struct {
+    p1_wit_ctx_t witness;
+    rs32_pack_ctx_t pack;
+} rs32_witness_pack_t;
+
+static void rs32_witness_pack_worker(int tid, int nt, void *ptr, thread_scratch_t *scr) {
+    rs32_witness_pack_t *ctx = ptr;
+    /* Both existing workers partition the same polynomial rows. Run them on
+     * one four-block slice at a time while its witness is still cache-hot. */
+    const int chunks = P1_N_HH / 4;
+    int first = (uint64_t)chunks * tid / nt, end = (uint64_t)chunks * (tid + 1) / nt;
+    for (int chunk = first; chunk < end; chunk++) {
+        p1_stage1_worker(chunk, chunks, &ctx->witness, scr);
+        rs32_pack_worker(chunk, chunks, &ctx->pack, scr);
+    }
+}
+
+static void rs32_commit_tree0(ccd_pool_t *pool, rs32_mem_t *m, int use_uniform, int already_packed, uint8_t root_out[32], double *t_pack, double *t_enc) {
     double t0 = now_sec();
-    rs32_pack_ctx_t pk = { { m->polys[0], m->polys[1], m->polys[2] },
-                           { m->src_lo0[0], m->src_lo0[1], m->src_lo0[2] },
-                           { m->src_lo1[0], m->src_lo1[1], m->src_lo1[2] },
-                           { m->src_hi0[0], m->src_hi0[1], m->src_hi0[2] },
-                           { m->src_hi1[0], m->src_hi1[1], m->src_hi1[2] } };
-    pool_run(pool, rs32_pack_worker, &pk);
+    if (!already_packed) {
+        rs32_pack_ctx_t pk = rs32_pack_context(m);
+        pool_run(pool, rs32_pack_worker, &pk);
+    }
     double t1 = now_sec();
     for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
         rs32_upper_ctx_t up = { use_uniform, cid,
@@ -2768,7 +2800,7 @@ static void rs32_commit_tree0(ccd_pool_t *pool, rs32_mem_t *m, int use_uniform, 
     rs32_build_merkle_upper(m->tree0, N_LEAVES0, N_LEAVES0 >> RS32_SLAB_B);
     memcpy(root_out, m->tree0[1], 32);
     double t2 = now_sec();
-    if (t_pack) *t_pack = (t1 - t0) * 1e3;
+    if (t_pack) *t_pack = already_packed ? 0.0 : (t1 - t0) * 1e3;
     if (t_enc)  *t_enc  = (t2 - t1) * 1e3;
 }
 
@@ -2801,12 +2833,18 @@ static size_t rs32_prove(
 
     /* STAGE 1: Witness Generation */
     p1_wit_ctx_t wc = { m->inputs, m->X_bytes, m->Y_bytes, { m->polys[0], m->polys[1], m->polys[2] } };
-    pool_run(pool, p1_stage1_worker, &wc);
+    const int pack_with_witness = P1_LOG_HASHES == 18;
+    if (pack_with_witness) {
+        rs32_witness_pack_t ctx = { wc, rs32_pack_context(m) };
+        pool_run(pool, rs32_witness_pack_worker, &ctx);
+    } else {
+        pool_run(pool, p1_stage1_worker, &wc);
+    }
     double t1 = now_sec();
 
     /* STAGE 2: Blocked GF(2^32) Commitment (768 B standard single-chunk BLAKE3 leaves!) */
     double tp = 0, te = 0;
-    rs32_commit_tree0(pool, m, use_uniform, pf->commit_root, &tp, &te);
+    rs32_commit_tree0(pool, m, use_uniform, pack_with_witness, pf->commit_root, &tp, &te);
     double t2 = now_sec();
 
     /* HARDENED FIAT-SHAMIR CONTRACT: bind full protocol geometry header BEFORE commit_root! */
@@ -3724,9 +3762,9 @@ static int rs32_selftest_high_coset(ccd_pool_t *pool, rs32_mem_t *m) {
     p1_wit_ctx_t wc = { m->inputs, m->X_bytes, m->Y_bytes, { m->polys[0], m->polys[1], m->polys[2] } };
     pool_run(pool, p1_stage1_worker, &wc);
     uint8_t root_mix[32], root_uni[32];
-    rs32_commit_tree0(pool, m, 0, root_mix, NULL, NULL);
+    rs32_commit_tree0(pool, m, 0, 0, root_mix, NULL, NULL);
     /* Grab high-coset point x_hi = (3 * N_K) + 17 (last coset!) from ws after uniform run */
-    rs32_commit_tree0(pool, m, 1, root_uni, NULL, NULL);
+    rs32_commit_tree0(pool, m, 1, 0, root_uni, NULL, NULL);
     if (memcmp(root_mix, root_uni, 32) != 0) { fprintf(stderr, "FATAL mixed != uniform root!\n"); return 0; }
     /* Direct novel-basis evaluation at x_pt = 3*N_K + 17 (which is STILL in ws_lo0/lo1/hi0/hi1 from cid=3!) */
     uint32_t loc_pt = 17u, x_pt = (3u << LOG_K) | loc_pt;
@@ -3892,6 +3930,9 @@ int main(int argc, char **argv) {
     int bi = 0; for (int it = 0; it < ni; it++) if (pt_tot[it] == pt_s[mid]) { bi = it; break; }
     int bv = 0; for (int it = 0; it < ni; it++) if (vt_tot[it] == vt_s[mid]) { bv = it; break; }
 
+#if P1_LOG_HASHES == 18
+    printf("  S1 includes witness generation and packing; S2 starts with packed coefficients.\n");
+#endif
     printf("[RS%d Narrow-768B | N=%6u | %-21s | %-14s | %-13s | pow=%2d | %2dT]\n",
            LOG_RS, N_HASHES, wl_names[wl_mode], rs_name, enc_name, pow_bits, nt);
     printf("  Verify: PASS (err=0) | RootEq(Mix==Uni)+HighCoset: PASS | Tamper: %d/%d\n", rej, n_tamper);
