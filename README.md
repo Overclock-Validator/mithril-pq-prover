@@ -20,7 +20,7 @@ cmp "$build_dir/mithril_rs32.bin" rs32_fixtures/mithril_rs16_8k_indep_radix448.b
 "$build_dir/mithril_rs32" --nt=1 --wl=0 --verify-proof="$build_dir/mithril_rs32_opt.bin"
 ```
 
-The [RS32 commitment benchmarks](benchmarks/rs32-commitment/README.md) compare complete 16K and 262K proofs against main and the preceding PR revision. The [Ryzen profile](benchmarks/rs32-profiling/README.md) covers four-coset replay, Stage 4 weight reuse, and verifier batching.
+The [Stage 3A and Stage 4 benchmarks](benchmarks/rs32-stage34/README.md) measure the fused CPU rounds, full proving time and proof equivalence. The [RS32 commitment benchmarks](benchmarks/rs32-commitment/README.md) compare complete 16K and 262K proofs against main and the preceding PR revision. The [Ryzen profile](benchmarks/rs32-profiling/README.md) covers four-coset replay, Stage 4 weight reuse, and verifier batching.
 
 The [16K verifier investigation](benchmarks/verifier-16k/README.md) measures the effect of the preceding prover on core frequency and tests the updated arithmetic. The [dense O1 experiment](experiments/o1/README.md) includes the CPU parity path and the CUDA fixture check.
 
