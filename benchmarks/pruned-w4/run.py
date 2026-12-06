@@ -26,7 +26,8 @@ def measure(command, directory, rss, key):
                     status = Path(f"/proc/{pid}/status").read_text()
                     current = re.search(r"VmRSS:\s+(\d+)", status)
                     if current:
-                        rss.writerow([*key, round(1000 * (time.monotonic() - started), 3), current[1]])
+                        now = time.monotonic()
+                        rss.writerow([*key, round(1000 * (now - started), 3), round(now, 6), current[1]])
             except (FileNotFoundError, ProcessLookupError):
                 pass
             time.sleep(.002)
@@ -55,7 +56,7 @@ def run(out, baseline_header):
             subprocess.run([*common, *args, "-pthread", "-lm", "-o", d / name], check=True)
         rss, pipeline, pack = map(csv.writer, (rf, pf, cf))
         key = ["pass", "arm", "rows", "threads"]
-        rss.writerow(key + ["elapsed_ms", "rss_kib"])
+        rss.writerow(key + ["elapsed_ms", "monotonic_s", "rss_kib"])
         pipeline.writerow(key + ["signatures", "keygen_sign_ms", "verify_pack_ms", "audit_ms", "peak_kib"])
         pack.writerow(key + ["iteration", "monotonic_s", "verify_pack_ms", "peak_kib", "witness_sha256"])
         expected = None
