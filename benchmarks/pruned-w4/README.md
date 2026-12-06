@@ -1,6 +1,35 @@
 # Pruned-W4 witness pipeline on Ryzen 7 9700X
 
-The batch driver verifies deterministic Pruned-W4 signatures, emits 87 permutation inputs per signer and zero-pads the remaining rows. Its serial audit re-verifies each signature and compares every witness byte and padding byte. The comparison uses the target branch `main` at `72641198cf0e` and executable sources from `perf/ryzen-verifier-and-o1` at `afa33cc9c746`. The driver generates synthetic authentication siblings and signing keys for benchmarking.
+The host driver generates deterministic signed fixtures, verifies them, and packs 87 permutation inputs per signer. It then re-verifies each signature and compares every canonical witness byte and every padding byte. Both verification and the full audit use the worker count selected by `--nt`.
+
+## Parallel full-witness audit
+
+The serial control is the previous PR #1 head `fb7476326617`. The parallel audit is from `4ba1b65c8fb1` on `perf/ryzen-verifier-and-o1`. The PR target `main` at `72641198cf0e` has the signature verification primitive but no batch audit entry point. The same eight physical cores prepared and packed the same signed fixtures on both revisions. For the audit, the new driver invokes the existing serial checker on disjoint signer ranges. The last range includes all trailing padding. A range assigned to a thread that fails to start runs on the caller.
+
+| Rows | Signatures | Audit workers | Audit mean / p99 / peak ms | Whole command mean / p99 / peak ms | Process RSS median / peak GiB | Avg CU/block | CU/ns |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16,384 | 188 | 1 | 9.292 / 9.3 / 9.3 | 31.693 / 33.767 / 33.767 | 0.0040 / 0.0035 | N/A | N/A |
+| 16,384 | 188 | 8 | 1.383 / 2.5 / 2.5 | 24.671 / 32.076 / 32.076 | 0.0030 / 0.0035 | N/A | N/A |
+| 262,144 | 3,013 | 1 | 146.892 / 147.4 / 147.4 | 445.064 / 452.343 / 452.343 | 0.0229 / 0.0224 | N/A | N/A |
+| 262,144 | 3,013 | 8 | 20.300 / 20.6 / 20.6 | 316.731 / 319.513 / 319.513 | 0.0069 / 0.0228 | N/A | N/A |
+
+On the Ryzen 7 9700X, the full audit was faster in all 12 measured pairs at each size. Paired savings ranged from 6.8–8.1 ms at 16K (6.72× mean speedup) and 125.6–127.2 ms at 262K (7.24×). The complete command includes startup, key generation and signing, verification and packing, four tamper checks, restoration, the full audit, witness export and the measurement wrapper. Mean command time fell 22.2% and 28.8%. At 16K the command improved in 11/12 pairs. In pair 7 it rose 0.893 ms while key generation and signing rose from 10.4 to 19.9 ms, before the audit ran. The source of that variation is unresolved. At 262K the command improved in 12/12 pairs.
+
+GCC 15.2.0, `-O3 -march=native`, CPUs 0–7, shared benchmark lock. Pair 0 warmed both revisions at both sizes and was excluded. The next 12 pairs alternated revision and size order in fresh processes. The driver reports audit time to 0.1 ms, including worker startup and joins. Nearest-rank p99 equals the maximum for 12 observations. RSS was sampled every 2 ms during the measured process lifetimes. Peak is the maximum whole-process high-water from GNU time. The sampled median and kernel high-water use different Linux interfaces. All 52 runs passed the four tamper checks and exported identical bytes within each size. [Raw phase times, process peaks and witness checksums](audit.csv) · [Timestamped process RSS](audit-rss.csv.gz)
+
+Strict and address/undefined-behavior sanitizer builds passed the host wiring suite on the Ryzen. The tests cover unequal partitions, signature and witness corruption at worker boundaries, forced thread-start failures, undersized buffers, corrupt padding, empty signer batches and excess worker requests.
+
+To repeat the comparison from the repository root on the same CPU topology:
+
+```sh
+build=$(mktemp -d)
+git archive fb7476326617 experiments/mithril_sig_pipeline.c mithril_sig_batch.h wots_pruned_w4.h | tar -x -C "$build"
+gcc -O3 -march=native -Wall -Wextra -Werror -I"$build" "$build/experiments/mithril_sig_pipeline.c" -pthread -lm -o "$build/serial"
+gcc -O3 -march=native -Wall -Wextra -Werror -I. experiments/mithril_sig_pipeline.c -pthread -lm -o "$build/parallel"
+taskset -c 0-7 python3 benchmarks/pruned-w4/audit.py "$build/serial" "$build/parallel" audit-results
+```
+
+The measurements below cover the introduction of the host pipeline at `afa33cc9c746` compared with `main` at `72641198cf0e`. Their whole-driver audit timings use the earlier serial implementation.
 
 ## Matched verification and packing
 
