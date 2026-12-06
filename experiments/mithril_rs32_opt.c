@@ -1493,18 +1493,6 @@ static inline void m_fe_to_psi_limbs(p1_fe_t v, uint8_t out[32]) {
     memcpy(out, tmp, 32);
 }
 
-static void m_build_vpshufb_map_lut(
-    const gf128_t *ef, int K, const gf128_t map[256],
-    __m512i lut_lo[32][4], __m512i lut_hi[32][4]
-) {
-    for (int k = 0; k < K; k++) {
-        gf128_t bvals[8];
-        for (int bit = 0; bit < 8; bit++) bvals[bit] = gf128_mul(ef[k], map[1u << bit]);
-        build_vpshufb_byte_row(bvals, lut_lo[k], lut_hi[k]);
-    }
-}
-
-
 static void m_build_c_rs(int rs_mode, const p1_fe_t gam[7], p1_fe_t c[128]) {
     static const int g4[7] = {2,2,2,2,2,2,2}, g3[3] = {4,4,8};
     int ns = (rs_mode == 4) ? 7 : 3;
@@ -1754,68 +1742,68 @@ typedef struct {
     const uint8_t *X_bytes, *Y_bytes;
     const p1_fe_t *wh_j;
     int            rk; /* 3, 4, 5 */
-    __m512i        lutU_ll[32][4], lutU_hl[32][4], lutU_lh[32][4], lutU_hh[32][4];
-    __m512i        lutV_ll[32][4], lutV_hl[32][4], lutV_lh[32][4], lutV_hh[32][4];
+    __m512i u_matrix[32][4], v_matrix[32][4];
     gf128_t       *Ul_out, *Uh_out, *Vl_out, *Vh_out;
     p1_fe_t        p_G[MAX_WORKERS][512];
 } m_proj_stream_ctx_t;
 
-static inline void m_fold_k_xor_64(
-    const uint8_t *p0, const uint8_t *p1, size_t stride, int K,
-    const __m512i lut_lo[32][4], const __m512i lut_hi[32][4], __m512i out[16]
-) {
-    const __m512i mask0f = _mm512_set1_epi8(0x0F);
-    __m512i acc[16]; for (int q = 0; q < 16; q++) acc[q] = _mm512_setzero_si512();
-    for (int k = 0; k < K; k++) {
-        __m512i x = _mm512_xor_si512(_mm512_load_si512(p0 + (size_t)k*stride), _mm512_load_si512(p1 + (size_t)k*stride));
-        __m512i xlo = _mm512_and_si512(x, mask0f), xhi = _mm512_and_si512(_mm512_srli_epi16(x, 4), mask0f);
-        __m512i t0 = lut_lo[k][0], t1 = lut_lo[k][1], t2 = lut_lo[k][2], t3 = lut_lo[k][3];
-        __m512i h0 = lut_hi[k][0], h1 = lut_hi[k][1], h2 = lut_hi[k][2], h3 = lut_hi[k][3];
-        uint8_t blo[64] __attribute__((aligned(64))), bhi[64] __attribute__((aligned(64)));
-        _mm512_store_si512(blo, xlo); _mm512_store_si512(bhi, xhi);
-        for (int q = 0; q < 16; q++) {
-            __m512i sl = _mm512_setr_epi32(
-                (int)(uint32_t)blo[4*q+0]*0x01010101u, (int)(uint32_t)blo[4*q+0]*0x01010101u, (int)(uint32_t)blo[4*q+0]*0x01010101u, (int)(uint32_t)blo[4*q+0]*0x01010101u,
-                (int)(uint32_t)blo[4*q+1]*0x01010101u, (int)(uint32_t)blo[4*q+1]*0x01010101u, (int)(uint32_t)blo[4*q+1]*0x01010101u, (int)(uint32_t)blo[4*q+1]*0x01010101u,
-                (int)(uint32_t)blo[4*q+2]*0x01010101u, (int)(uint32_t)blo[4*q+2]*0x01010101u, (int)(uint32_t)blo[4*q+2]*0x01010101u, (int)(uint32_t)blo[4*q+2]*0x01010101u,
-                (int)(uint32_t)blo[4*q+3]*0x01010101u, (int)(uint32_t)blo[4*q+3]*0x01010101u, (int)(uint32_t)blo[4*q+3]*0x01010101u, (int)(uint32_t)blo[4*q+3]*0x01010101u);
-            __m512i sh = _mm512_setr_epi32(
-                (int)(uint32_t)bhi[4*q+0]*0x01010101u, (int)(uint32_t)bhi[4*q+0]*0x01010101u, (int)(uint32_t)bhi[4*q+0]*0x01010101u, (int)(uint32_t)bhi[4*q+0]*0x01010101u,
-                (int)(uint32_t)bhi[4*q+1]*0x01010101u, (int)(uint32_t)bhi[4*q+1]*0x01010101u, (int)(uint32_t)bhi[4*q+1]*0x01010101u, (int)(uint32_t)bhi[4*q+1]*0x01010101u,
-                (int)(uint32_t)bhi[4*q+2]*0x01010101u, (int)(uint32_t)bhi[4*q+2]*0x01010101u, (int)(uint32_t)bhi[4*q+2]*0x01010101u, (int)(uint32_t)bhi[4*q+2]*0x01010101u,
-                (int)(uint32_t)bhi[4*q+3]*0x01010101u, (int)(uint32_t)bhi[4*q+3]*0x01010101u, (int)(uint32_t)bhi[4*q+3]*0x01010101u, (int)(uint32_t)bhi[4*q+3]*0x01010101u);
-            (void)sl; (void)sh; (void)t0; (void)t1; (void)t2; (void)t3; (void)h0; (void)h1; (void)h2; (void)h3;
+/* Each eight-byte input group maps to eight independent 256-bit values.
+ * The four GFNI matrices emit eight output bytes each, including both
+ * extension-field halves in one traversal of the input rows. */
+static void rs32_projection_matrices(const p1_fe_t *eq, int count, const gf128_t map[256],
+                                     __m512i matrices[32][4]) {
+    for (int k = 0; k < count; k++) {
+        uint64_t rows[32] = {0};
+        for (int bit = 0; bit < 8; bit++) {
+            p1_fe_t contribution = p1_mul_base(eq[k], map[1u << bit]);
+            uint8_t bytes[32];
+            memcpy(bytes, &contribution, sizeof(bytes));
+            /* GFNI encodes output bit b in matrix byte 7-b. */
+            for (int j = 0; j < 32; j++)
+                for (int b = 0; b < 8; b++)
+                    rows[j] |= (uint64_t)((bytes[j] >> b) & 1u) << (8*(7-b) + bit);
+        }
+        memcpy(matrices[k], rows, sizeof(rows));
+    }
+}
+
+static void rs32_project_64(const uint8_t *first, const uint8_t *second, int count,
+                            const __m512i matrices[32][4], __m512i low[16], __m512i high[16]) {
+    /* Within each 8 by 8 byte block, change from byte-major to word-major. */
+    const __m512i transpose = _mm512_setr_epi64(
+        0x3830282018100800ULL, 0x3931292119110901ULL, 0x3a322a221a120a02ULL, 0x3b332b231b130b03ULL,
+        0x3c342c241c140c04ULL, 0x3d352d251d150d05ULL, 0x3e362e261e160e06ULL, 0x3f372f271f170f07ULL);
+    const __m512i lower = _mm512_setr_epi64(0,8,1,9,2,10,3,11);
+    const __m512i upper = _mm512_setr_epi64(4,12,5,13,6,14,7,15);
+    /* Stage the strided rows once; the two lane groups share these loads. */
+    __m512i rows[32];
+    for (int k = 0; k < count; k++) {
+        __m512i row = _mm512_load_si512(first + (size_t)k*X_STRIDE);
+        if (second) row = _mm512_xor_si512(row, _mm512_load_si512(second + (size_t)k*X_STRIDE));
+        rows[k] = row;
+    }
+    for (int group = 0; group < 8; group += 4) {
+        __m512i accum[4][4] = {{0}};
+        for (int k = 0; k < count; k++) {
+            for (int h = 0; h < 4; h++) {
+                __m512i word = _mm512_permutexvar_epi64(_mm512_set1_epi64(group+h), rows[k]);
+                for (int j = 0; j < 4; j++)
+                    accum[h][j] = _mm512_xor_si512(accum[h][j],
+                                  _mm512_gf2p8affine_epi64_epi8(word, matrices[k][j], 0));
+            }
+        }
+        for (int h = 0; h < 4; h++) {
+            for (int j = 0; j < 4; j++)
+                accum[h][j] = _mm512_permutexvar_epi8(transpose, accum[h][j]);
+            int i = 2*(group+h);
+            low[i] = _mm512_permutex2var_epi64(accum[h][0], lower, accum[h][1]);
+            low[i+1] = _mm512_permutex2var_epi64(accum[h][0], upper, accum[h][1]);
+            high[i] = _mm512_permutex2var_epi64(accum[h][2], lower, accum[h][3]);
+            high[i+1] = _mm512_permutex2var_epi64(accum[h][2], upper, accum[h][3]);
         }
     }
-    /* Reuse native fast p1_fold_k_bytes_64_strided on XORed temp rows (zero code duplication, peak AVX-512 speed!) */
-    uint8_t xtmp[16 * 64] __attribute__((aligned(64)));
-    for (int k = 0; k < K; k++)
-        _mm512_store_si512(xtmp + (size_t)k * 64u, _mm512_xor_si512(_mm512_load_si512(p0 + (size_t)k*stride), _mm512_load_si512(p1 + (size_t)k*stride)));
-    p1_fold_k_bytes_64_strided(xtmp, 64u, K, lut_lo, lut_hi, out);
 }
 
-static inline void m_fold_k_xor_fast(
-    const uint8_t *p0, const uint8_t *p1, size_t stride, int K,
-    const __m512i lut_lo[32][4], const __m512i lut_hi[32][4], __m512i out[16]
-) {
-    uint8_t xtmp[16 * 64] __attribute__((aligned(64)));
-    for (int k = 0; k < K; k++)
-        _mm512_store_si512(xtmp + (size_t)k * 64u, _mm512_xor_si512(_mm512_load_si512(p0 + (size_t)k*stride), _mm512_load_si512(p1 + (size_t)k*stride)));
-    p1_fold_k_bytes_64_strided(xtmp, 64u, K, lut_lo, lut_hi, out);
-}
-
-static inline void m_fold_k_xor_fast2(
-    const uint8_t *p0, const uint8_t *p1, size_t stride, int K,
-    const __m512i lut_ll[32][4], const __m512i lut_hl[32][4],
-    const __m512i lut_lh[32][4], const __m512i lut_hh[32][4],
-    __m512i out_l[16], __m512i out_h[16]
-) {
-    uint8_t xtmp[16 * 64] __attribute__((aligned(64)));
-    for (int k = 0; k < K; k++)
-        _mm512_store_si512(xtmp + (size_t)k * 64u, _mm512_xor_si512(_mm512_load_si512(p0 + (size_t)k*stride), _mm512_load_si512(p1 + (size_t)k*stride)));
-    p1_fold_k_bytes_64_strided(xtmp, 64u, K, lut_ll, lut_hl, out_l);
-    p1_fold_k_bytes_64_strided(xtmp, 64u, K, lut_lh, lut_hh, out_h);
-}
 
 static void m_proj_stream_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
     (void)scr;
@@ -1838,8 +1826,8 @@ static void m_proj_stream_worker(int tid, int nt, void *vctx, thread_scratch_t *
                     __m512i dul[16], duh[16], dvl[16], dvh[16];
                     for (int p = 0; p < n_pairs; p++) {
                         size_t o0 = (size_t)(2*p*K)*X_STRIDE, o1 = (size_t)((2*p+1)*K)*X_STRIDE;
-                        m_fold_k_xor_fast2(Xr+o0, Xr+o1, X_STRIDE, K, ctx->lutU_ll, ctx->lutU_hl, ctx->lutU_lh, ctx->lutU_hh, dul, duh);
-                        m_fold_k_xor_fast2(Yr+o0, Yr+o1, X_STRIDE, K, ctx->lutV_ll, ctx->lutV_hl, ctx->lutV_lh, ctx->lutV_hh, dvl, dvh);
+                        rs32_project_64(Xr+o0, Xr+o1, K, ctx->u_matrix, dul, duh);
+                        rs32_project_64(Yr+o0, Yr+o1, K, ctx->v_matrix, dvl, dvh);
                         for (int q = 0; q < 16; q++) {
                             __m512i pl, ph, tl, th;
                             m_gf256_mul_fast_x4(dul[q], duh[q], dvl[q], dvh[q], &pl, &ph);
@@ -1851,19 +1839,10 @@ static void m_proj_stream_worker(int tid, int nt, void *vctx, thread_scratch_t *
                     }
                 } else {
                     __m512i u0l[16], u0h[16], u1l[16], u1h[16], v0l[16], v0h[16], v1l[16], v1h[16];
-                    uint8_t buf[32 * 64] __attribute__((aligned(64)));
-                    for (int k = 0; k < 32; k++) _mm512_store_si512(buf + k*64, _mm512_load_si512(Xr + (size_t)k*X_STRIDE));
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutU_ll, ctx->lutU_hl, u0l);
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutU_lh, ctx->lutU_hh, u0h);
-                    for (int k = 0; k < 32; k++) _mm512_store_si512(buf + k*64, _mm512_load_si512(Xr + (size_t)(k+32)*X_STRIDE));
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutU_ll, ctx->lutU_hl, u1l);
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutU_lh, ctx->lutU_hh, u1h);
-                    for (int k = 0; k < 32; k++) _mm512_store_si512(buf + k*64, _mm512_load_si512(Yr + (size_t)k*X_STRIDE));
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutV_ll, ctx->lutV_hl, v0l);
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutV_lh, ctx->lutV_hh, v0h);
-                    for (int k = 0; k < 32; k++) _mm512_store_si512(buf + k*64, _mm512_load_si512(Yr + (size_t)(k+32)*X_STRIDE));
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutV_ll, ctx->lutV_hl, v1l);
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutV_lh, ctx->lutV_hh, v1h);
+                    rs32_project_64(Xr, NULL, 32, ctx->u_matrix, u0l, u0h);
+                    rs32_project_64(Xr + 32u*X_STRIDE, NULL, 32, ctx->u_matrix, u1l, u1h);
+                    rs32_project_64(Yr, NULL, 32, ctx->v_matrix, v0l, v0h);
+                    rs32_project_64(Yr + 32u*X_STRIDE, NULL, 32, ctx->v_matrix, v1l, v1h);
                     size_t dst_r = (size_t)r * (2u * N_HASHES) + 2u * h_base;
                     for (int q = 0; q < 16; q++) {
                         size_t d = dst_r + 8u * (size_t)q;
@@ -1986,6 +1965,81 @@ static void m_proj_low_worker(int tid, int nt, void *vctx, thread_scratch_t *scr
     }
     for (int b = 0; b < n_b; b++) ctx->p_G[tid][b] = (p1_fe_t){ loc_Gl[b], loc_Gh[b] };
     if (do_p6) for (int b = 0; b < 128; b++) ctx->p_P6[tid][b] = (p1_fe_t){ loc_P6l[b], loc_P6h[b] };
+}
+
+/* Fold the preceding challenge and accumulate this round's message in the
+ * same traversal. Each permutation round owns a disjoint set of hash rows. */
+typedef struct {
+    const gf128_t *ul, *uh, *vl, *vh;
+    gf128_t *out_ul, *out_uh, *out_vl, *out_vh;
+    const p1_fe_t *eq;
+    p1_fe_t previous, s0[N_ROUNDS], sinf[N_ROUNDS];
+    uint32_t count;
+    int use_alt;
+} rs32_high_fold_t;
+
+static inline void rs32_fold_four(const gf128_t *lo, const gf128_t *hi,
+                                  const m_gf256_pre_x4_t *z, __m512i *fl, __m512i *fh) {
+    __m512i el, ol, eh, oh, ml, mh;
+    deinterleave_x4(_mm512_load_si512(lo), _mm512_load_si512(lo + 4), &el, &ol);
+    deinterleave_x4(_mm512_load_si512(hi), _mm512_load_si512(hi + 4), &eh, &oh);
+    m_gf256_mul_pre_x4(z, _mm512_xor_si512(el, ol), _mm512_xor_si512(eh, oh), &ml, &mh);
+    *fl = _mm512_xor_si512(el, ml);
+    *fh = _mm512_xor_si512(eh, mh);
+}
+
+static void rs32_high_fold_worker(int tid, int nt, void *arg, thread_scratch_t *scratch) {
+    (void)scratch;
+    rs32_high_fold_t *ctx = arg;
+    const uint32_t count = ctx->count;
+    m_gf256_pre_x4_t z = m_gf256_prep_x4(ctx->previous);
+    for (int r = tid; r < N_ROUNDS; r += nt) {
+        size_t dst = (size_t)r * count, src = 2 * dst;
+        p1_unred_acc_t a0, ai;
+        p1_acc_zero(&a0); p1_acc_zero(&ai);
+        uint32_t h = 0;
+        for (; h + 4 <= count/2; h += 4) {
+            __m512i ul[2], uh[2], vl[2], vh[2];
+            for (int k = 0; k < 2; k++) {
+                uint32_t pos = 2*h + 4*k;
+                rs32_fold_four(ctx->ul + src + 2*pos, ctx->uh + src + 2*pos, &z, &ul[k], &uh[k]);
+                rs32_fold_four(ctx->vl + src + 2*pos, ctx->vh + src + 2*pos, &z, &vl[k], &vh[k]);
+                _mm512_store_si512(ctx->out_ul + dst + pos, ul[k]);
+                _mm512_store_si512(ctx->out_uh + dst + pos, uh[k]);
+                _mm512_store_si512(ctx->out_vl + dst + pos, vl[k]);
+                _mm512_store_si512(ctx->out_vh + dst + pos, vh[k]);
+            }
+            __m512i eu, ou, euh, ouh, ev, ov, evh, ovh, wl, wh, pl, ph;
+            deinterleave_x4(ul[0], ul[1], &eu, &ou);
+            deinterleave_x4(uh[0], uh[1], &euh, &ouh);
+            deinterleave_x4(vl[0], vl[1], &ev, &ov);
+            deinterleave_x4(vh[0], vh[1], &evh, &ovh);
+            deinterleave_x4(_mm512_loadu_si512(ctx->eq+h), _mm512_loadu_si512(ctx->eq+h+2), &wl, &wh);
+            m_gf256_mul_fast_x4(ctx->use_alt ? ou : eu, ctx->use_alt ? ouh : euh,
+                                ctx->use_alt ? ov : ev, ctx->use_alt ? ovh : evh, &pl, &ph);
+            p1_madd_unred_x4(pl, ph, wl, wh, &a0);
+            m_gf256_mul_fast_x4(_mm512_xor_si512(eu, ou), _mm512_xor_si512(euh, ouh),
+                                _mm512_xor_si512(ev, ov), _mm512_xor_si512(evh, ovh), &pl, &ph);
+            p1_madd_unred_x4(pl, ph, wl, wh, &ai);
+        }
+        p1_fe_t s0 = p1_acc_finish(&a0), si = p1_acc_finish(&ai);
+        for (; h < count/2; h++) {
+            p1_fe_t u[2], v[2];
+            for (int k = 0; k < 2; k++) {
+                uint32_t pos = 2*h+k;
+                size_t j = src + 2*pos;
+                p1_fe_t u0 = {ctx->ul[j], ctx->uh[j]}, u1 = {ctx->ul[j+1], ctx->uh[j+1]};
+                p1_fe_t v0 = {ctx->vl[j], ctx->vh[j]}, v1 = {ctx->vl[j+1], ctx->vh[j+1]};
+                u[k] = p1_add(u0, p1_mul(ctx->previous, p1_add(u0, u1)));
+                v[k] = p1_add(v0, p1_mul(ctx->previous, p1_add(v0, v1)));
+                ctx->out_ul[dst+pos] = u[k].lo; ctx->out_uh[dst+pos] = u[k].hi;
+                ctx->out_vl[dst+pos] = v[k].lo; ctx->out_vh[dst+pos] = v[k].hi;
+            }
+            s0 = p1_add(s0, p1_mul(ctx->eq[h], p1_mul(u[ctx->use_alt], v[ctx->use_alt])));
+            si = p1_add(si, p1_mul(ctx->eq[h], p1_mul(p1_add(u[0], u[1]), p1_add(v[0], v[1]))));
+        }
+        ctx->s0[r] = s0; ctx->sinf[r] = si;
+    }
 }
 
 /* ==================== 4. STAGE 4: SINGLE-PASS 256-BIT O1, FAST BRIDGE, 7R/RADIX/LEGACY, COMMON-MASK WIRING ==================== */
@@ -2200,6 +2254,7 @@ typedef struct {
     const p1_frob_lut_t *fb;
     gf128_t             *T_lo[N_POLYS], *E_lo[N_POLYS], *E_hi[N_POLYS];
     p1_fe_t              p_s0[MAX_WORKERS], p_s1[MAX_WORKERS], p_s2[MAX_WORKERS];
+    int accumulate_odd;
 } m_o2_ctx_t;
 
 static void m_o2_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
@@ -2244,10 +2299,11 @@ static void m_o2_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
                 }
                 p1_apply_frob256_16x_soa(wal, wah, ctx->fb, eol, eoh);
 #if P1_LOG_HASHES == 18
-                /* The first fold consumes these same weights after its challenge is drawn. */
+                /* The first fold reuses the converted terms and weights after the challenge. */
                 for (int k = 0; k < 4; k++) {
-                    _mm512_store_si512(&ctx->E_lo[m][blk + 4*k], eol[k]);
-                    _mm512_store_si512(&ctx->E_hi[m][blk + 4*k], eoh[k]);
+                    _mm512_stream_si512((__m512i *)&ctx->T_lo[m][blk + 4*k], t_out[k]);
+                    _mm512_stream_si512((__m512i *)&ctx->E_lo[m][blk + 4*k], eol[k]);
+                    _mm512_stream_si512((__m512i *)&ctx->E_hi[m][blk + 4*k], eoh[k]);
                 }
 #endif
                 for (int pair = 0; pair < 4; pair += 2) {
@@ -2257,13 +2313,19 @@ static void m_o2_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
                     deinterleave_x4(eoh[pair], eoh[pair+1], &eeh, &eoh2);
                     __m512i td = _mm512_xor_si512(tev, tod);
                     gf128_madd_unred_x4(tev, eel,  &a0_lo, &a0_hi); gf128_madd_unred_x4(tev, eeh,  &b0_lo, &b0_hi);
-                    gf128_madd_unred_x4(tod, eol2, &a1_lo, &a1_hi); gf128_madd_unred_x4(tod, eoh2, &b1_lo, &b1_hi);
+                    if (ctx->accumulate_odd) {
+                        gf128_madd_unred_x4(tod, eol2, &a1_lo, &a1_hi);
+                        gf128_madd_unred_x4(tod, eoh2, &b1_lo, &b1_hi);
+                    }
                     gf128_madd_unred_x4(td, _mm512_xor_si512(eel, eol2), &a2_lo, &a2_hi);
                     gf128_madd_unred_x4(td, _mm512_xor_si512(eeh, eoh2), &b2_lo, &b2_hi);
                 }
             }
         }
     }
+#if P1_LOG_HASHES == 18
+    _mm_sfence();
+#endif
     ctx->p_s0[tid] = (p1_fe_t){ gf128_hsum_x4(gf128_reduce_x4(a0_lo,a0_hi)), gf128_hsum_x4(gf128_reduce_x4(b0_lo,b0_hi)) };
     ctx->p_s1[tid] = (p1_fe_t){ gf128_hsum_x4(gf128_reduce_x4(a1_lo,a1_hi)), gf128_hsum_x4(gf128_reduce_x4(b1_lo,b1_hi)) };
     ctx->p_s2[tid] = (p1_fe_t){ gf128_hsum_x4(gf128_reduce_x4(a2_lo,a2_hi)), gf128_hsum_x4(gf128_reduce_x4(b2_lo,b2_hi)) };
@@ -2280,7 +2342,7 @@ typedef struct {
     const p1_frob_lut_t *fb;
     p1_fe_t              ch;
     gf128_t             *T_lo_out[N_POLYS], *T_hi_out[N_POLYS], *E_lo_out[N_POLYS], *E_hi_out[N_POLYS];
-    gf128_t             *const *weight_lo, *const *weight_hi;
+    gf128_t             *const *weight_lo, *const *weight_hi, *const *term_lo;
     p1_fe_t              p_s0[MAX_WORKERS], p_s2[MAX_WORKERS];
 } m_o2_fold1_ctx_t;
 
@@ -2310,16 +2372,19 @@ static void m_o2_fold1_worker(int tid, int nt, void *vctx, thread_scratch_t *scr
             for (uint32_t u = 0; u < 2048; u += 16) {
                 uint32_t blk = v_base + u;
                 uint32_t o   = blk >> 1;
-                __m512i pin[4] = { _mm512_load_si512(&pm512[(blk>>2)+0]), _mm512_load_si512(&pm512[(blk>>2)+1]),
-                                   _mm512_load_si512(&pm512[(blk>>2)+2]), _mm512_load_si512(&pm512[(blk>>2)+3]) };
-                __m512i t_out[4]; apply_vpshufb_16x_zmm4(pin, g_beta_vpshufb_lo, g_beta_vpshufb_hi, t_out);
+                __m512i t_out[4];
 #if P1_LOG_HASHES == 18
                 __m512i eol[4], eoh[4];
                 for (int k = 0; k < 4; k++) {
-                    eol[k] = _mm512_load_si512(&ctx->weight_lo[m][blk + 4*k]);
-                    eoh[k] = _mm512_load_si512(&ctx->weight_hi[m][blk + 4*k]);
+                    uint32_t offset = blk + 4u*k;
+                    t_out[k] = _mm512_load_si512(ctx->term_lo[m] + offset);
+                    eol[k] = _mm512_load_si512(ctx->weight_lo[m] + offset);
+                    eoh[k] = _mm512_load_si512(ctx->weight_hi[m] + offset);
                 }
 #else
+                __m512i pin[4];
+                for (int k = 0; k < 4; k++) pin[k] = _mm512_load_si512(pm512 + (blk >> 2) + k);
+                apply_vpshufb_16x_zmm4(pin, g_beta_vpshufb_lo, g_beta_vpshufb_hi, t_out);
                 __m512i wal[4], wah[4], wrl, wrh, eol[4], eoh[4];
                 for (int k = 0; k < 4; k++) {
                     m_gf256_mul_pre_x4(&ehzp, _mm512_load_si512(&wpzl[u+4*k]), _mm512_load_si512(&wpzh[u+4*k]), &wal[k], &wah[k]);
@@ -2903,14 +2968,11 @@ static size_t rs32_prove(
     }
     /* R3, R4 (delta-only) + R5 (materialize U, V) */
     for (int rk = 3; rk <= 5; rk++) {
-        int K = 1 << rk; p1_fe_t ef[32]; gf128_t efl[32], efh[32]; p1_build_eq_lsb(z_zc, rk, ef);
-        for (int i=0;i<K;i++){efl[i]=ef[i].lo; efh[i]=ef[i].hi;}
+        int K = 1 << rk; p1_fe_t ef[32]; p1_build_eq_lsb(z_zc, rk, ef);
         sc->X_bytes=m->X_bytes; sc->Y_bytes=m->Y_bytes; sc->wh_j=wh_j; sc->rk=rk;
         sc->Ul_out=m->X_al; sc->Uh_out=m->X_ah; sc->Vl_out=m->Y_al; sc->Vh_out=m->Y_ah;
-        m_build_vpshufb_map_lut(efl, K, g_m_map_x, sc->lutU_ll, sc->lutU_hl);
-        m_build_vpshufb_map_lut(efh, K, g_m_map_x, sc->lutU_lh, sc->lutU_hh);
-        m_build_vpshufb_map_lut(efl, K, g_m_map_V, sc->lutV_ll, sc->lutV_hl);
-        m_build_vpshufb_map_lut(efh, K, g_m_map_V, sc->lutV_lh, sc->lutV_hh);
+        rs32_projection_matrices(ef, K, g_m_map_x, sc->u_matrix);
+        rs32_projection_matrices(ef, K, g_m_map_V, sc->v_matrix);
         pool_run(pool, m_proj_stream_worker, sc);
         int nb = 1 << (12 - rk), use_alt = p1_eq(r_zc[rk], p1_zero());
         for (int b=0;b<nb;b++){p1_fe_t s=p1_zero(); for(int t=0;t<nt;t++) s=p1_add(s,sc->p_G[t][b]); G_arr[b]=s;}
@@ -2941,20 +3003,7 @@ static size_t rs32_prove(
     free(lc); free(sc); free(G_arr); free(J_arr); free(eq_low_buf); free(wl); free(wh_j); free(eq_r_hi);
 
     /* R13..LOG_ZC-1: High-hash axes + implicit K_carry */
-    p1_fe_t *U_hi = (p1_fe_t *)p1_alloc64((size_t)(N_ROUNDS * P1_N_HH) * sizeof(p1_fe_t));
-    p1_fe_t *V_hi = (p1_fe_t *)p1_alloc64((size_t)(N_ROUNDS * P1_N_HH) * sizeof(p1_fe_t));
     p1_fe_t *eq_rh = (p1_fe_t *)p1_alloc64((size_t)P1_N_HH * sizeof(p1_fe_t));
-    p1_fe_t z12 = z_zc[12];
-    for (int r = 0; r < N_ROUNDS; r++) {
-        const gf128_t *ucl_r=Ucl+(size_t)r*(2u*P1_N_HH), *uch_r=Uch+(size_t)r*(2u*P1_N_HH);
-        const gf128_t *vcl_r=Vcl+(size_t)r*(2u*P1_N_HH), *vch_r=Vch+(size_t)r*(2u*P1_N_HH);
-        for (uint32_t H = 0; H < P1_N_HH; H++) {
-            p1_fe_t u0={ucl_r[2*H],uch_r[2*H]}, u1={ucl_r[2*H+1],uch_r[2*H+1]};
-            p1_fe_t v0={vcl_r[2*H],vch_r[2*H]}, v1={vcl_r[2*H+1],vch_r[2*H+1]};
-            U_hi[(size_t)r*P1_N_HH+H] = p1_add(u0, p1_mul(z12, p1_add(u0, u1)));
-            V_hi[(size_t)r*P1_N_HH+H] = p1_add(v0, p1_mul(z12, p1_add(v0, v1)));
-        }
-    }
     p1_fe_t K_carry = p1_one();
     uint32_t cur_H = P1_N_HH;
     for (int rk = 13; rk < LOG_ZC; rk++) {
@@ -2962,32 +3011,32 @@ static size_t rs32_prove(
         if (rem == 0) eq_rh[0] = p1_one(); else p1_build_eq_lsb(r_zc + rk + 1, rem, eq_rh);
         uint32_t half = cur_H >> 1;
         p1_fe_t q0 = p1_zero(), qinf = p1_zero();
+        rs32_high_fold_t fold = {
+            .ul=Ucl, .uh=Uch, .vl=Vcl, .vh=Vch,
+            .out_ul=Unl, .out_uh=Unh, .out_vl=Vnl, .out_vh=Vnh,
+            .eq=eq_rh, .previous=z_zc[rk-1], .count=cur_H, .use_alt=use_alt
+        };
+        if (half >= 32) pool_run(pool, rs32_high_fold_worker, &fold);
+        else rs32_high_fold_worker(0, 1, &fold, NULL);
         for (int r = 0; r < N_ROUNDS; r++) {
-            p1_fe_t *Ur = U_hi + (size_t)r * P1_N_HH, *Vr = V_hi + (size_t)r * P1_N_HH;
-            p1_fe_t s0 = p1_zero(), sinf = p1_zero();
-            for (uint32_t h = 0; h < half; h++) {
-                p1_fe_t u0=Ur[2*h], u1=Ur[2*h+1], v0=Vr[2*h], v1=Vr[2*h+1];
-                p1_fe_t ue=use_alt?u1:u0, ve=use_alt?v1:v0;
-                s0   = p1_add(s0,   p1_mul(eq_rh[h], p1_mul(ue, ve)));
-                sinf = p1_add(sinf, p1_mul(eq_rh[h], p1_mul(p1_add(u0,u1), p1_add(v0,v1))));
-            }
-            q0 = p1_add(q0, p1_mul(gam[r], s0)); qinf = p1_add(qinf, p1_mul(gam[r], sinf));
+            q0 = p1_add(q0, p1_mul(gam[r], fold.s0[r]));
+            qinf = p1_add(qinf, p1_mul(gam[r], fold.sinf[r]));
         }
         pf->zc_q0[rk] = q0; pf->zc_qinf[rk] = qinf;
         p1_fe_t msg[2] = { q0, qinf }; qrom_fs_absorb(&fs, msg, sizeof(msg));
         p1_fe_t z = p1_fs_squeeze(&fs, 100u + (uint32_t)rk); z_zc[rk] = z;
         K_carry = p1_mul(K_carry, use_alt ? p1_add(p1_one(), z) : p1_mul(z, p1_inv(r_zc[rk])));
-        for (int r = 0; r < N_ROUNDS; r++) {
-            p1_fe_t *Ur = U_hi + (size_t)r * P1_N_HH, *Vr = V_hi + (size_t)r * P1_N_HH;
-            for (uint32_t h = 0; h < half; h++) {
-                Ur[h] = p1_add(Ur[2*h], p1_mul(z, p1_add(Ur[2*h], Ur[2*h+1])));
-                Vr[h] = p1_add(Vr[2*h], p1_mul(z, p1_add(Vr[2*h], Vr[2*h+1])));
-            }
-        }
+        gf128_t *tmp = Ucl; Ucl = Unl; Unl = tmp;
+        tmp = Uch; Uch = Unh; Unh = tmp;
+        tmp = Vcl; Vcl = Vnl; Vnl = tmp;
+        tmp = Vch; Vch = Vnh; Vnh = tmp;
         cur_H = half;
     }
-    for (int r = 0; r < N_ROUNDS; r++) pf->U_claim[r] = U_hi[(size_t)r * P1_N_HH];
-    free(eq_rh); free(V_hi); free(U_hi);
+    for (int r = 0; r < N_ROUNDS; r++) {
+        p1_fe_t u0 = {Ucl[2*r], Uch[2*r]}, u1 = {Ucl[2*r+1], Uch[2*r+1]};
+        pf->U_claim[r] = p1_add(u0, p1_mul(z_zc[LOG_ZC-1], p1_add(u0, u1)));
+    }
+    free(eq_rh);
     qrom_fs_absorb(&fs, pf->U_claim, sizeof(pf->U_claim));
     double t3 = now_sec();
 
@@ -3037,6 +3086,7 @@ static size_t rs32_prove(
     }
     free(o1c); free(W_az);
 
+    p1_fe_t radix_claim = p1_zero();
     if (rs_mode == 0) {
         memcpy(pf->rs_data, d_part, 128 * sizeof(p1_fe_t));
         qrom_fs_absorb(&fs, pf->rs_data, 128 * sizeof(p1_fe_t));
@@ -3065,6 +3115,12 @@ static size_t rs32_prove(
                     for (int s=0;s<b;s++){sig_g[(b-1)-s]=cur; cur=p1_sq(cur);}
                     for (int k=0;k<b;k++) U[k] = p1_add(U[k], p1_mul(sig_g[k], U[j*b + k]));
                 }
+            } else {
+                /* Evaluating the final radix block at gr gives the initial
+                 * witness-sumcheck claim, the sum of the even and odd terms. */
+                radix_claim = U[g - 1];
+                for (int j = g - 2; j >= 0; j--)
+                    radix_claim = p1_add(U[j], p1_mul(gr, radix_claim));
             }
             cur_n = b;
         }
@@ -3078,9 +3134,11 @@ static size_t rs32_prove(
         Wlm0_l, Wlm0_h, Wlm1_l, Wlm1_h, Wlo_l, Wlo_h, W->eq_hh_z, W->eq_hh_r, W->eq_lM0, W->eq_lM1, W->eq_lO, m->fb,
         { m->Tl_a[0], m->Tl_a[1], m->Tl_a[2] }, { m->El_a[0], m->El_a[1], m->El_a[2] }, { m->Eh_a[0], m->Eh_a[1], m->Eh_a[2] }
     };
+    o2.accumulate_odd = (rs_mode == 0);
     pool_run(pool, m_o2_worker, &o2);
     p1_fe_t s0=p1_zero(), s1=p1_zero(), s2=p1_zero();
     for (int t = 0; t < nt; t++) { s0=p1_add(s0,o2.p_s0[t]); s1=p1_add(s1,o2.p_s1[t]); s2=p1_add(s2,o2.p_s2[t]); }
+    if (rs_mode != 0) s1 = p1_add(radix_claim, s0);
     pf->wsc_s0[0]=s0; pf->wsc_s1[0]=s1; pf->wsc_s2[0]=s2;
     p1_fe_t z_open[LOG_OUTER];
     p1_fe_t wsc_claim = p1_add(s0, s1);
@@ -3096,7 +3154,7 @@ static size_t rs32_prove(
             { (1==LOG_INTERLEAVE)?m->T_row_l[0]:m->Tl_b[0], (1==LOG_INTERLEAVE)?m->T_row_l[1]:m->Tl_b[1], (1==LOG_INTERLEAVE)?m->T_row_l[2]:m->Tl_b[2] },
             { (1==LOG_INTERLEAVE)?m->T_row_h[0]:m->Th_b[0], (1==LOG_INTERLEAVE)?m->T_row_h[1]:m->Th_b[1], (1==LOG_INTERLEAVE)?m->T_row_h[2]:m->Th_b[2] },
             { m->El_b[0], m->El_b[1], m->El_b[2] }, { m->Eh_b[0], m->Eh_b[1], m->Eh_b[2] },
-            m->El_a, m->Eh_a
+            m->El_a, m->Eh_a, m->Tl_a
         };
         pool_run(pool, m_o2_fold1_worker, &f1);
         s0 = s2 = p1_zero();
