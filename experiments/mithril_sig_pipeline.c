@@ -91,9 +91,9 @@ static int run_scale(const pw4_dp_t *dp, uint32_t n_hashes, int nt, const char *
         return 0;
     }
 
-    /* Serial canonical witness audit on packed RS32 buffer */
+    /* Audit the restored buffer using the same worker count as packing. */
     double t2 = now_ms();
-    int audit_ok = mithril_audit_packed_witness(dp, txs, n_sigs, rs32_inputs, n_hashes);
+    int audit_ok = mithril_audit_packed_witness_mt(dp, txs, n_sigs, rs32_inputs, n_hashes, nt);
     double ms_audit = now_ms() - t2;
     if (!audit_ok) {
         fprintf(stderr, "FATAL: witness audit failed for N=%u\n", n_hashes);

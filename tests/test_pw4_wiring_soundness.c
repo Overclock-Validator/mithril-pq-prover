@@ -210,6 +210,33 @@ int main(void) {
     assert(bad == (int)(N_SIGS / 4));
     assert(!mithril_batch_verify_and_pack_mt(dp, copy, N_SIGS, rows - 2, packed, 4, &bad));
     assert(bad == -1);
+    copy[N_SIGS / 4].sig[0] ^= 1;
+    /* An unsuccessful pack can leave a partial trace. Rebuild a clean control. */
+    assert(mithril_batch_verify_and_pack_mt(dp, copy, N_SIGS, rows, packed, 4, &bad));
+    packed[(size_t)rows * 64u - 1] = 1;
+    assert(!mithril_audit_packed_witness_mt(dp, copy, N_SIGS, packed, rows, 8));
+    packed[(size_t)rows * 64u - 1] = 0;
+    assert(mithril_audit_packed_witness_mt(dp, copy, N_SIGS, packed, rows, 8));
+    assert(!mithril_audit_packed_witness_mt(dp, copy, N_SIGS, packed, rows - 2, 8));
+    /* Exercise unequal slices, real threads and synchronous fallback.
+     * Put a bad signature at each slice start and a bad byte at each end. */
+    for (unsigned t = 0; t < 8; t++) {
+        unsigned first = N_SIGS * t / 8;
+        unsigned end = N_SIGS * (t + 1) / 8;
+        size_t last_byte = (size_t)end * PW4_VERIFY_PERMS * 64u - 1;
+        copy[first].sig[0] ^= 1;
+        assert(!mithril_audit_packed_witness_mt(dp, copy, N_SIGS, packed, rows, 8));
+        copy[first].sig[0] ^= 1;
+        packed[last_byte] ^= 1;
+        assert(!mithril_audit_packed_witness_mt(dp, copy, N_SIGS, packed, rows, 8));
+        packed[last_byte] ^= 1;
+    }
+    /* More workers than signers, no padding, and a padding-only batch. */
+    assert(mithril_audit_packed_witness_mt(dp, copy, 2, packed, 2 * PW4_VERIFY_PERMS, 128));
+    uint8_t padding[64] = {0};
+    assert(mithril_audit_packed_witness_mt(dp, NULL, 0, padding, 1, 8));
+    padding[63] = 1;
+    assert(!mithril_audit_packed_witness_mt(dp, NULL, 0, padding, 1, 8));
     free(copy);
     free(packed);
     puts("[PASS] Canonical witness, padding, and worker-start failure checks.");

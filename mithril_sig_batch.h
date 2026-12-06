@@ -257,6 +257,48 @@ static inline int mithril_audit_packed_witness(
     return 1;
 }
 
+typedef struct {
+    const pw4_dp_t *dp;
+    const mithril_tx_sig_t *txs;
+    const uint8_t *inputs;
+    uint32_t n_sigs, n_hashes;
+    int ok;
+} msig_audit_slice_t;
+
+static void *msig_audit_worker(void *arg) {
+    msig_audit_slice_t *s = (msig_audit_slice_t *)arg;
+    s->ok = mithril_audit_packed_witness(s->dp, s->txs, s->n_sigs, s->inputs, s->n_hashes);
+    return NULL;
+}
+
+static inline int mithril_audit_packed_witness_mt(
+    const pw4_dp_t *dp, const mithril_tx_sig_t *txs, uint32_t n_sigs,
+    const uint8_t *inputs, uint32_t n_hashes, int nt
+) {
+    if (nt <= 1 || n_sigs <= 1)
+        return mithril_audit_packed_witness(dp, txs, n_sigs, inputs, n_hashes);
+    if (n_sigs > n_hashes / PW4_VERIFY_PERMS || (uint64_t)n_hashes * 64u > SIZE_MAX)
+        return 0;
+    if (nt > 64) nt = 64;
+    if ((uint32_t)nt > n_sigs) nt = (int)n_sigs;
+
+    msig_audit_slice_t slices[64];
+    for (int t = 0; t < nt; t++) {
+        uint32_t first = (uint64_t)n_sigs * t / nt;
+        uint32_t end = (uint64_t)n_sigs * (t + 1) / nt;
+        uint32_t first_row = first * PW4_VERIFY_PERMS;
+        /* The final slice owns all padding, including an underfilled batch. */
+        uint32_t end_row = (t + 1 == nt) ? n_hashes : end * PW4_VERIFY_PERMS;
+        slices[t] = (msig_audit_slice_t){dp, txs + first, inputs + (size_t)first_row * 64u,
+                                         end - first, end_row - first_row, 0};
+    }
+    msig_run_workers(nt, slices, sizeof(slices[0]), msig_audit_worker);
+    for (int t = 0; t < nt; t++) {
+        if (!slices[t].ok) return 0;
+    }
+    return 1;
+}
+
 /* Export exact N_HASHES x 64 B RS32 witness input file for CPU/GPU prover ingestion */
 static inline int mithril_export_witness_file(const char *path, const uint8_t *rs32_inputs, uint32_t n_hashes) {
     FILE *fp = fopen(path, "wb");

@@ -24,7 +24,7 @@ The [16K verifier investigation](benchmarks/verifier-16k/README.md) measures the
 
 ## Pruned-W4 signature witnesses
 
-The host pipeline generates deterministic signed fixtures, verifies each signature, and packs 87 permutation inputs per signer. A serial audit regenerates the canonical witness and checks padding. The independent-permutation RS32 proof covers the hash rows. A proof of batch authorization would also need to bind the required signer list and signature wiring.
+The host pipeline generates deterministic signed fixtures, verifies each signature, and packs 87 permutation inputs per signer. The full audit uses the same worker count as packing. Each worker re-verifies its signatures and compares every witness byte. The final worker also checks the zero padding. The independent-permutation RS32 proof covers the hash rows. A proof of batch authorization would also need to bind the required signer list and signature wiring.
 
 ```sh
 gcc -O3 -Wall -Wextra -Werror -I. experiments/mithril_sig_pipeline.c -o pipeline -pthread -lm
