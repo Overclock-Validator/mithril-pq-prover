@@ -45,7 +45,11 @@
 
 /* ==================== 1. GEOMETRY & FRI SCHEDULE ==================== */
 #define RS32_D_EXT    (LOG_RS - 16) /* 0 (8K), 1 (16K), 3 (64K), 5 (262K) */
-#define RS32_SLAB_B   11            /* 2,048 pts/slab (256 KiB/poly -> fits private L2!) */
+#if P1_LOG_HASHES == 18
+#define RS32_SLAB_B   9
+#else
+#define RS32_SLAB_B   11
+#endif
 #define RS32_SLAB_PTS (1u << RS32_SLAB_B)
 #define RS32_SLAB_STRIDE (RS32_SLAB_PTS + 4u) /* +128B pad eliminates 64 KiB L1d/L2 set conflict */
 #define RS32_N_COSETS 4u
@@ -90,13 +94,15 @@ static gf128_t g_m_map_x[256], g_m_map_V[256];
 static gf128_t g_m_b1_sq[8], g_m_b1_sr[8], g_m_b2_sr[8], g_m_a5_sr;
 static gf128_t g_m_beta_dual[128], g_m_blo_m127[128];
 static p1_fe_t g_m_bhi_m127[128];
-static p1_frob_lut_t g_m_frob_seek8[8], g_m_frob_seek16[16], g_m_frob_sq1;
+static p1_frob_lut_t g_m_frob_seek8[8], g_m_frob_seek16[16];
 
 /* GF(2^32) extension element u (u^2 + u = mu = iota16(0x2000)) & 4-limb E basis */
 static gf128_t g_b32_mu, g_b32_u;
 static gf128_t g_b32_eta[4];            /* 4 B-basis elements of E = GF(2^128) */
 static gf128_t g_b32_ebasis[128];       /* bit (r*32 + hi*16 + b) -> eta[r] * (hi?u:1) * IOTA16_BASIS[b] */
 static gf128_t g_b32_byte_to_e[16][256];/* byte idx in canonical 16B B-limb word -> gf128_t */
+/* Nibble tables for the g_beta to B-limb linear map, in SIMD lookup order. */
+static __m512i g_pack_lo[16][4], g_pack_hi[16][4];
 static uint8_t g_gbeta_to_blimb[16][256][16]; /* byte idx in g_beta word -> 16B B-limb XOR contrib */
 static uint8_t g_blimb_to_gbeta[16][256][16]; /* exact inverse */
 
@@ -119,9 +125,7 @@ static inline gf128_t gf128_pow2k(gf128_t a, int k) {
     for (int i = 0; i < k; i++) a = gf128_sq(a);
     return a;
 }
-static inline p1_fe_t m_sigma_pow(p1_fe_t a, int k) {
-    k &= 255; for (int i = 0; i < k; i++) a = p1_sq(a); return a;
-}
+#include "mithril_frobenius.h"
 static inline int m_gf128_trace(gf128_t a) {
     gf128_t s = a, c = a; for (int i = 1; i < 128; i++) { c = gf128_sq(c); s = gf128_add(s, c); }
     return (int)(s.w[0] & 1u);
@@ -390,7 +394,6 @@ static int rs32_init_all_tables(void) {
     }
     for (int tid = 0; tid < 8;  tid++) m_build_single_frob_lut(129 + 16 * tid, &g_m_frob_seek8[tid]);
     for (int tid = 0; tid < 16; tid++) m_build_single_frob_lut(129 +  8 * tid, &g_m_frob_seek16[tid]);
-    m_build_single_frob_lut(1, &g_m_frob_sq1);
 
     /* 3. GF(2^32) extension u: u^2 + u = mu in F with Tr_{F/GF(2)}(mu) = 1 */
     uint16_t mu16 = 0;
@@ -457,6 +460,11 @@ static int rs32_init_all_tables(void) {
             for (int bit = 0; bit < 8; bit++) if ((v >> bit) & 1)
                 for (int o = 0; o < 16; o++) g_gbeta_to_blimb[bi][v][o] ^= gb_bit_to_bl[bi*8 + bit][o];
         }
+    }
+    for (int bi = 0; bi < 16; bi++) {
+        gf128_t bits[8];
+        memcpy(bits, &gb_bit_to_bl[8 * bi], sizeof(bits));
+        build_vpshufb_byte_row(bits, g_pack_lo[bi], g_pack_hi[bi]);
     }
     /* Self-test g_beta -> B-limb -> gf128_t on 512 random words */
     uint64_t st_rng = 0x123456789ABCDEF0ULL;
@@ -571,39 +579,45 @@ static int rs32_init_all_tables(void) {
  *   pl_lo0[p], pl_lo1[p], pl_hi0[p], pl_hi1[p].
  * Total coeff memory = 3 * 4 * 32 * N_K = 384 * N_K B (= 192 MiB at 262K). */
 typedef struct {
-    const uint8_t *polys[N_POLYS];
-    __m256i       *lo0[N_POLYS], *lo1[N_POLYS], *hi0[N_POLYS], *hi1[N_POLYS];
+    uint8_t *const *polys;
+    __m256i *const *lo0, *const *lo1, *const *hi0, *const *hi1;
 } rs32_pack_ctx_t;
 
 static void rs32_pack_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
     (void)scr;
     rs32_pack_ctx_t *ctx = (rs32_pack_ctx_t *)vctx;
-    uint32_t per = N_K / (uint32_t)nt;
-    uint32_t k0 = (uint32_t)tid * per, k1 = (tid == nt - 1) ? N_K : k0 + per;
+    /* A pair of points holds sixteen 128-bit input words. Each pair is
+     * wholly within a slab, including when threads split unevenly. */
+    uint32_t pair_count = N_K / 2;
+    uint32_t first = (uint64_t)pair_count * (unsigned)tid / (unsigned)nt;
+    uint32_t end = (uint64_t)pair_count * (unsigned)(tid + 1) / (unsigned)nt;
+    const __m512i gather = _mm512_setr_epi32(0,4,8,12,16,20,24,28,0,4,8,12,16,20,24,28);
     for (int p = 0; p < N_POLYS; p++) {
-        const uint8_t *src = ctx->polys[p];
-        uint8_t *d0 = (uint8_t *)ctx->lo0[p], *d1 = (uint8_t *)ctx->lo1[p];
-        uint8_t *d2 = (uint8_t *)ctx->hi0[p], *d3 = (uint8_t *)ctx->hi1[p];
-        for (uint32_t k = k0; k < k1; k++) {
-            size_t k_idx = (size_t)(k >> RS32_SLAB_B) * RS32_SLAB_STRIDE + (size_t)(k & (RS32_SLAB_PTS - 1u));
-            uint8_t *p0 = d0 + k_idx * 32u, *p1 = d1 + k_idx * 32u;
-            uint8_t *p2 = d2 + k_idx * 32u, *p3 = d3 + k_idx * 32u;
-            for (uint32_t lane = 0; lane < 8u; lane++) {
-                const uint8_t *w = src + (((size_t)k << 3) | lane) * 16u;
-                uint64_t bl0 = 0, bl1 = 0;
-                for (int bi = 0; bi < 16; bi++) {
-                    uint64_t t0, t1;
-                    memcpy(&t0, g_gbeta_to_blimb[bi][w[bi]], 8);
-                    memcpy(&t1, g_gbeta_to_blimb[bi][w[bi]] + 8, 8);
-                    bl0 ^= t0; bl1 ^= t1;
-                }
-                uint32_t v0 = (uint32_t)bl0, v1 = (uint32_t)(bl0 >> 32);
-                uint32_t v2 = (uint32_t)bl1, v3 = (uint32_t)(bl1 >> 32);
-                memcpy(p0 + lane * 4u, &v0, 4); memcpy(p1 + lane * 4u, &v1, 4);
-                memcpy(p2 + lane * 4u, &v2, 4); memcpy(p3 + lane * 4u, &v3, 4);
+        for (uint32_t pair = first; pair < end; pair++) {
+            uint32_t k = 2 * pair;
+            size_t slot = (size_t)(k >> RS32_SLAB_B) * RS32_SLAB_STRIDE + (k & (RS32_SLAB_PTS - 1u));
+            const uint8_t *words = ctx->polys[p] + (size_t)pair * 256;
+            __m512i input[4], out[4];
+            for (int j = 0; j < 4; j++)
+                input[j] = _mm512_load_si512(words + 64*j);
+            apply_vpshufb_16x_zmm4(input, g_pack_lo, g_pack_hi, out);
+            __m256i *limbs[4] = {ctx->lo0[p], ctx->lo1[p], ctx->hi0[p], ctx->hi1[p]};
+            for (int limb = 0; limb < 4; limb++) {
+                __m512i indices = _mm512_add_epi32(gather, _mm512_set1_epi32(limb));
+                __m512i low = _mm512_permutex2var_epi32(out[0], indices, out[1]);
+                __m512i high = _mm512_permutex2var_epi32(out[2], indices, out[3]);
+                __m512i values = _mm512_shuffle_i64x2(low, high, 0x44);
+#if P1_LOG_HASHES == 18
+                _mm512_stream_si512((__m512i *)(limbs[limb] + slot), values);
+#else
+                _mm512_store_si512(limbs[limb] + slot, values);
+#endif
             }
         }
     }
+#if P1_LOG_HASHES == 18
+    _mm_sfence();
+#endif
 }
 
 /* Standard single-chunk BLAKE3 for 768 B leaf0 (12 x 64 B blocks, < 1024 B!) */
@@ -637,9 +651,9 @@ static inline void rs32_hash_fri_leaf_scalar(const p1_fe_t *fl, int arity, uint8
 }
 
 /* Blocked Upper Transform (stages LOG_K-1 down to RS32_SLAB_B) for one coset cid in 0..3.
- * Notice: RS32_SLAB_B = 11 >= RS32_D_EXT (<= 5), so ALL upper stages use F16 twiddles!
+ * Notice: In mixed mode RS32_SLAB_B >= RS32_D_EXT. The upper transform checks its twiddles before taking the F16 path.
  * In uniform mode we still call rs32_bfly_b32_64x for an exact uniform vs mixed control! */
-#define RS32_N_SLABS (N_K >> RS32_SLAB_B) /* 8 (8K), 16 (16K), 64 (64K), 256 (262K) */
+#define RS32_N_SLABS (N_K >> RS32_SLAB_B)
 
 typedef struct {
     int      use_uniform;
@@ -653,11 +667,89 @@ static void rs32_upper_worker(int tid, int nt, void *vctx, thread_scratch_t *scr
     (void)scr;
     rs32_upper_ctx_t *ctx = (rs32_upper_ctx_t *)vctx;
     uint32_t x_coset = ctx->cid << LOG_K;
-    /* Process columns in pairs (2 contiguous s indices = 64 B = 1 __m512i -> 100% AVX-512!) */
     uint32_t n_pairs = RS32_SLAB_PTS >> 1; /* 1,024 pairs */
     uint32_t per = n_pairs / (uint32_t)nt;
     uint32_t p0 = (uint32_t)tid * per, p1 = (tid == nt - 1) ? n_pairs : p0 + per;
-    /* L1/L2-hot column scratch: RS32_N_SLABS <= 256 -> 4 * 256 * 64 B = 64 KiB! */
+
+    /* Check if all upper stages use F16 twiddles (always true when !use_uniform and RS32_SLAB_B >= RS32_D_EXT) */
+    int all_f16 = !ctx->use_uniform;
+    if (all_f16) {
+        for (int i = LOG_K - 1; i >= RS32_SLAB_B && all_f16; i--) {
+            uint32_t stride = 1u << (i - RS32_SLAB_B + 1);
+            for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride) {
+                uint32_t x_blk = x_coset | (blk << RS32_SLAB_B);
+                if (!g_tw_stage[i][x_blk >> (i + 1)].is_small) { all_f16 = 0; break; }
+            }
+        }
+    }
+
+    /* Precompute subtree hit mask per stage for Stage 5 selective replay butterfly pruning */
+    uint8_t blk_hit[LOG_K][RS32_N_SLABS];
+    if (ctx->slab_hit) {
+        for (int i = LOG_K - 1; i >= RS32_SLAB_B; i--) {
+            uint32_t stride = 1u << (i - RS32_SLAB_B + 1);
+            for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride) {
+                uint8_t any = 0;
+                for (uint32_t t = blk; t < blk + stride; t++) any |= ctx->slab_hit[t];
+                blk_hit[i][blk] = any;
+            }
+        }
+    }
+
+    if (all_f16) {
+        /* F16-decoupled path: lo and hi halves of GF(2^32) are 100% independent!
+         * The two temporary arrays each hold one vector per slab. */
+        __m512i a0[RS32_N_SLABS] __attribute__((aligned(64)));
+        __m512i a1[RS32_N_SLABS] __attribute__((aligned(64)));
+        for (int poly = 0; poly < N_POLYS; poly++) {
+            const __m256i *s_arr0[2] = { ctx->src_lo0[poly], ctx->src_hi0[poly] };
+            const __m256i *s_arr1[2] = { ctx->src_lo1[poly], ctx->src_hi1[poly] };
+            __m256i       *w_arr0[2] = { ctx->ws_lo0[poly],  ctx->ws_hi0[poly]  };
+            __m256i       *w_arr1[2] = { ctx->ws_lo1[poly],  ctx->ws_hi1[poly]  };
+            for (int half_idx = 0; half_idx < 2; half_idx++) {
+                const __m256i *src0 = s_arr0[half_idx], *src1 = s_arr1[half_idx];
+                __m256i       *dst0 = w_arr0[half_idx], *dst1 = w_arr1[half_idx];
+                for (uint32_t pair = p0; pair < p1; pair++) {
+                    uint32_t s = pair << 1;
+                    for (uint32_t t = 0; t < RS32_N_SLABS; t++) {
+                        size_t idx = (size_t)t * RS32_SLAB_STRIDE + (size_t)s;
+                        a0[t] = _mm512_loadu_si512(&src0[idx]);
+                        a1[t] = _mm512_loadu_si512(&src1[idx]);
+                    }
+                    for (int i = LOG_K - 1; i >= RS32_SLAB_B; i--) {
+                        uint32_t half = 1u << (i - RS32_SLAB_B), stride = half << 1;
+                        for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride) {
+                            if (ctx->slab_hit && !blk_hit[i][blk]) continue;
+                            uint32_t x_blk = x_coset | (blk << RS32_SLAB_B);
+                            const rs32_tw_t *tw = &g_tw_stage[i][x_blk >> (i + 1)];
+                            __m512i w0 = _mm512_set1_epi8((char)tw->tc.w0);
+                            __m512i wc = _mm512_set1_epi8((char)tw->tc.w1c);
+                            __m512i w1 = _mm512_set1_epi8((char)tw->tc.w1);
+                            __m512i ws = _mm512_set1_epi8((char)tw->tc.wsum);
+                            for (uint32_t j = 0; j < half; j++)
+                                gfni_bfly_64x(&a0[blk+j], &a1[blk+j], &a0[blk+j+half], &a1[blk+j+half], w0, wc, w1, ws);
+                        }
+                    }
+                    if (!ctx->slab_hit) {
+                        for (uint32_t t = 0; t < RS32_N_SLABS; t++) {
+                            size_t idx = (size_t)t * RS32_SLAB_STRIDE + (size_t)s;
+                            _mm512_storeu_si512(&dst0[idx], a0[t]);
+                            _mm512_storeu_si512(&dst1[idx], a1[t]);
+                        }
+                    } else {
+                        for (uint32_t t = 0; t < RS32_N_SLABS; t++) {
+                            if (!ctx->slab_hit[t]) continue;
+                            size_t idx = (size_t)t * RS32_SLAB_STRIDE + (size_t)s;
+                            _mm512_storeu_si512(&dst0[idx], a0[t]);
+                            _mm512_storeu_si512(&dst1[idx], a1[t]);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     __m512i c0[RS32_N_SLABS] __attribute__((aligned(64)));
     __m512i c1[RS32_N_SLABS] __attribute__((aligned(64)));
     __m512i c2[RS32_N_SLABS] __attribute__((aligned(64)));
@@ -678,6 +770,7 @@ static void rs32_upper_worker(int tid, int nt, void *vctx, thread_scratch_t *scr
             for (int i = LOG_K - 1; i >= RS32_SLAB_B; i--) {
                 uint32_t half = 1u << (i - RS32_SLAB_B), stride = half << 1;
                 for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride) {
+                    if (ctx->slab_hit && !blk_hit[i][blk]) continue;
                     uint32_t x_blk = x_coset | (blk << RS32_SLAB_B);
                     const rs32_tw_t *tw = &g_tw_stage[i][x_blk >> (i + 1)];
                     if (!ctx->use_uniform && tw->is_small) {
@@ -727,7 +820,7 @@ static inline void rs32_run_lower_slab(
     __m256i *lo0, __m256i *lo1, __m256i *hi0, __m256i *hi1,
     uint32_t x_slab, int use_uniform
 ) {
-    /* Stages i = RS32_SLAB_B-1 (10) down to 1: half >= 2 -> pair adjacent j into 512-bit __m512i! */
+    /* Stages i = RS32_SLAB_B-1 down to 1: half >= 2 -> pair adjacent j into 512-bit __m512i! */
     for (int i = RS32_SLAB_B - 1; i >= 1; i--) {
         uint32_t half = 1u << i, stride = half << 1;
         for (uint32_t blk = 0; blk < RS32_SLAB_PTS; blk += stride) {
@@ -844,6 +937,126 @@ static void rs32_lower_worker(int tid, int nt, void *vctx, thread_scratch_t *scr
     }
 }
 
+
+
+/* Fused 4-Coset Single-Read Selective Replay (Pass 5):
+ * Reads src_lo0..src_hi1 from DRAM ONCE across all 4 cosets (4x DRAM read reduction at 262K!)
+ * and packs all <= RS32_N_SLABS hit (cid, slab) slots directly into existing ws_lo0..ws_hi1. */
+typedef struct {
+    const __m256i *src_lo0[N_POLYS], *src_lo1[N_POLYS], *src_hi0[N_POLYS], *src_hi1[N_POLYS];
+    __m256i       *ws_lo0[N_POLYS],  *ws_lo1[N_POLYS],  *ws_hi0[N_POLYS],  *ws_hi1[N_POLYS];
+    uint16_t       slot_map[RS32_N_COSETS][RS32_N_SLABS];
+    uint8_t        coset_any[RS32_N_COSETS];
+    uint32_t       total_hits;
+    uint32_t       slot_cid[RS32_N_SLABS];
+    uint32_t       slot_slab[RS32_N_SLABS];
+    const uint32_t *u0_idx;
+    uint32_t       nu0;
+    uint8_t      (*out_leaves)[768];
+} rs32_replay4_ctx_t;
+
+static void rs32_upper_replay4_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
+    (void)scr;
+    rs32_replay4_ctx_t *ctx = (rs32_replay4_ctx_t *)vctx;
+    uint32_t n_pairs = RS32_SLAB_PTS >> 1;
+    uint32_t per = n_pairs / (uint32_t)nt;
+    uint32_t p0 = (uint32_t)tid * per, p1 = (tid == nt - 1) ? n_pairs : p0 + per;
+
+    uint8_t blk_hit[RS32_N_COSETS][LOG_K][RS32_N_SLABS];
+    for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
+        if (!ctx->coset_any[cid]) continue;
+        for (int i = LOG_K - 1; i >= RS32_SLAB_B; i--) {
+            uint32_t stride = 1u << (i - RS32_SLAB_B + 1);
+            for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride) {
+                uint8_t any = 0;
+                for (uint32_t t = blk; t < blk + stride; t++)
+                    if (ctx->slot_map[cid][t] != 0xFFFFu) { any = 1; break; }
+                blk_hit[cid][i][blk] = any;
+            }
+        }
+    }
+
+    __m512i s0[RS32_N_SLABS] __attribute__((aligned(64)));
+    __m512i s1[RS32_N_SLABS] __attribute__((aligned(64)));
+    __m512i a0[RS32_N_SLABS] __attribute__((aligned(64)));
+    __m512i a1[RS32_N_SLABS] __attribute__((aligned(64)));
+
+    for (int poly = 0; poly < N_POLYS; poly++) {
+        const __m256i *s_arr0[2] = { ctx->src_lo0[poly], ctx->src_hi0[poly] };
+        const __m256i *s_arr1[2] = { ctx->src_lo1[poly], ctx->src_hi1[poly] };
+        __m256i       *w_arr0[2] = { ctx->ws_lo0[poly],  ctx->ws_hi0[poly]  };
+        __m256i       *w_arr1[2] = { ctx->ws_lo1[poly],  ctx->ws_hi1[poly]  };
+        for (int half_idx = 0; half_idx < 2; half_idx++) {
+            const __m256i *src0 = s_arr0[half_idx], *src1 = s_arr1[half_idx];
+            __m256i       *dst0 = w_arr0[half_idx], *dst1 = w_arr1[half_idx];
+            for (uint32_t pair = p0; pair < p1; pair++) {
+                uint32_t s = pair << 1;
+                for (uint32_t t = 0; t < RS32_N_SLABS; t++) {
+                    size_t idx = (size_t)t * RS32_SLAB_STRIDE + (size_t)s;
+                    s0[t] = _mm512_loadu_si512(&src0[idx]);
+                    s1[t] = _mm512_loadu_si512(&src1[idx]);
+                }
+                for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
+                    if (!ctx->coset_any[cid]) continue;
+                    uint32_t x_coset = cid << LOG_K;
+                    memcpy(a0, s0, sizeof(a0));
+                    memcpy(a1, s1, sizeof(a1));
+                    for (int i = LOG_K - 1; i >= RS32_SLAB_B; i--) {
+                        uint32_t half = 1u << (i - RS32_SLAB_B), stride = half << 1;
+                        for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride) {
+                            if (!blk_hit[cid][i][blk]) continue;
+                            uint32_t x_blk = x_coset | (blk << RS32_SLAB_B);
+                            const rs32_tw_t *tw = &g_tw_stage[i][x_blk >> (i + 1)];
+                            __m512i w0 = _mm512_set1_epi8((char)tw->tc.w0);
+                            __m512i wc = _mm512_set1_epi8((char)tw->tc.w1c);
+                            __m512i w1 = _mm512_set1_epi8((char)tw->tc.w1);
+                            __m512i ws = _mm512_set1_epi8((char)tw->tc.wsum);
+                            for (uint32_t j = 0; j < half; j++)
+                                gfni_bfly_64x(&a0[blk+j], &a1[blk+j], &a0[blk+j+half], &a1[blk+j+half], w0, wc, w1, ws);
+                        }
+                    }
+                    for (uint32_t t = 0; t < RS32_N_SLABS; t++) {
+                        uint16_t slot = ctx->slot_map[cid][t];
+                        if (slot == 0xFFFFu) continue;
+                        size_t didx = (size_t)slot * RS32_SLAB_STRIDE + (size_t)s;
+                        _mm512_storeu_si512(&dst0[didx], a0[t]);
+                        _mm512_storeu_si512(&dst1[didx], a1[t]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void rs32_lower_replay4_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
+    (void)scr;
+    rs32_replay4_ctx_t *ctx = (rs32_replay4_ctx_t *)vctx;
+    for (uint32_t slot = (uint32_t)tid; slot < ctx->total_hits; slot += (uint32_t)nt) {
+        uint32_t cid = ctx->slot_cid[slot], slab = ctx->slot_slab[slot];
+        size_t off = (size_t)slot * RS32_SLAB_STRIDE;
+        uint32_t x_slab = (cid << LOG_K) | (slab << RS32_SLAB_B);
+        for (int p = 0; p < N_POLYS; p++)
+            rs32_run_lower_slab(ctx->ws_lo0[p]+off, ctx->ws_lo1[p]+off, ctx->ws_hi0[p]+off, ctx->ws_hi1[p]+off, x_slab, 0);
+        uint32_t leaf_base = x_slab >> 1;
+        uint32_t leaf_end  = leaf_base + (RS32_SLAB_PTS >> 1);
+        for (uint32_t q = 0; q < ctx->nu0; q++) {
+            uint32_t idx = ctx->u0_idx[q];
+            if (idx < leaf_base || idx >= leaf_end) continue;
+            uint32_t loc = idx - leaf_base;
+            uint8_t *dst = ctx->out_leaves[q];
+            for (int p = 0; p < N_POLYS; p++) {
+                const __m256i *pl0 = ctx->ws_lo0[p]+off, *pl1 = ctx->ws_lo1[p]+off;
+                const __m256i *ph0 = ctx->ws_hi0[p]+off, *ph1 = ctx->ws_hi1[p]+off;
+                for (int s = 0; s < 2; s++) {
+                    uint32_t pt = 2u * loc + (uint32_t)s;
+                    memcpy(dst + 0,  &pl0[pt], 32); memcpy(dst + 32, &pl1[pt], 32);
+                    memcpy(dst + 64, &ph0[pt], 32); memcpy(dst + 96, &ph1[pt], 32);
+                    dst += 128;
+                }
+            }
+        }
+    }
+}
 
 /* ==================== FAST ZEN 5 GF128/GF256 SIMD KERNELS ==================== */
 /* Algebraic identity (for GF(2^128) mod x^128 + x^7 + x^2 + x + 1, tau = x^121):
@@ -1280,18 +1493,6 @@ static inline void m_fe_to_psi_limbs(p1_fe_t v, uint8_t out[32]) {
     memcpy(out, tmp, 32);
 }
 
-static void m_build_vpshufb_map_lut(
-    const gf128_t *ef, int K, const gf128_t map[256],
-    __m512i lut_lo[32][4], __m512i lut_hi[32][4]
-) {
-    for (int k = 0; k < K; k++) {
-        gf128_t bvals[8];
-        for (int bit = 0; bit < 8; bit++) bvals[bit] = gf128_mul(ef[k], map[1u << bit]);
-        build_vpshufb_byte_row(bvals, lut_lo[k], lut_hi[k]);
-    }
-}
-
-
 static void m_build_c_rs(int rs_mode, const p1_fe_t gam[7], p1_fe_t c[128]) {
     static const int g4[7] = {2,2,2,2,2,2,2}, g3[3] = {4,4,8};
     int ns = (rs_mode == 4) ? 7 : 3;
@@ -1541,68 +1742,68 @@ typedef struct {
     const uint8_t *X_bytes, *Y_bytes;
     const p1_fe_t *wh_j;
     int            rk; /* 3, 4, 5 */
-    __m512i        lutU_ll[32][4], lutU_hl[32][4], lutU_lh[32][4], lutU_hh[32][4];
-    __m512i        lutV_ll[32][4], lutV_hl[32][4], lutV_lh[32][4], lutV_hh[32][4];
+    __m512i u_matrix[32][4], v_matrix[32][4];
     gf128_t       *Ul_out, *Uh_out, *Vl_out, *Vh_out;
     p1_fe_t        p_G[MAX_WORKERS][512];
 } m_proj_stream_ctx_t;
 
-static inline void m_fold_k_xor_64(
-    const uint8_t *p0, const uint8_t *p1, size_t stride, int K,
-    const __m512i lut_lo[32][4], const __m512i lut_hi[32][4], __m512i out[16]
-) {
-    const __m512i mask0f = _mm512_set1_epi8(0x0F);
-    __m512i acc[16]; for (int q = 0; q < 16; q++) acc[q] = _mm512_setzero_si512();
-    for (int k = 0; k < K; k++) {
-        __m512i x = _mm512_xor_si512(_mm512_load_si512(p0 + (size_t)k*stride), _mm512_load_si512(p1 + (size_t)k*stride));
-        __m512i xlo = _mm512_and_si512(x, mask0f), xhi = _mm512_and_si512(_mm512_srli_epi16(x, 4), mask0f);
-        __m512i t0 = lut_lo[k][0], t1 = lut_lo[k][1], t2 = lut_lo[k][2], t3 = lut_lo[k][3];
-        __m512i h0 = lut_hi[k][0], h1 = lut_hi[k][1], h2 = lut_hi[k][2], h3 = lut_hi[k][3];
-        uint8_t blo[64] __attribute__((aligned(64))), bhi[64] __attribute__((aligned(64)));
-        _mm512_store_si512(blo, xlo); _mm512_store_si512(bhi, xhi);
-        for (int q = 0; q < 16; q++) {
-            __m512i sl = _mm512_setr_epi32(
-                (int)(uint32_t)blo[4*q+0]*0x01010101u, (int)(uint32_t)blo[4*q+0]*0x01010101u, (int)(uint32_t)blo[4*q+0]*0x01010101u, (int)(uint32_t)blo[4*q+0]*0x01010101u,
-                (int)(uint32_t)blo[4*q+1]*0x01010101u, (int)(uint32_t)blo[4*q+1]*0x01010101u, (int)(uint32_t)blo[4*q+1]*0x01010101u, (int)(uint32_t)blo[4*q+1]*0x01010101u,
-                (int)(uint32_t)blo[4*q+2]*0x01010101u, (int)(uint32_t)blo[4*q+2]*0x01010101u, (int)(uint32_t)blo[4*q+2]*0x01010101u, (int)(uint32_t)blo[4*q+2]*0x01010101u,
-                (int)(uint32_t)blo[4*q+3]*0x01010101u, (int)(uint32_t)blo[4*q+3]*0x01010101u, (int)(uint32_t)blo[4*q+3]*0x01010101u, (int)(uint32_t)blo[4*q+3]*0x01010101u);
-            __m512i sh = _mm512_setr_epi32(
-                (int)(uint32_t)bhi[4*q+0]*0x01010101u, (int)(uint32_t)bhi[4*q+0]*0x01010101u, (int)(uint32_t)bhi[4*q+0]*0x01010101u, (int)(uint32_t)bhi[4*q+0]*0x01010101u,
-                (int)(uint32_t)bhi[4*q+1]*0x01010101u, (int)(uint32_t)bhi[4*q+1]*0x01010101u, (int)(uint32_t)bhi[4*q+1]*0x01010101u, (int)(uint32_t)bhi[4*q+1]*0x01010101u,
-                (int)(uint32_t)bhi[4*q+2]*0x01010101u, (int)(uint32_t)bhi[4*q+2]*0x01010101u, (int)(uint32_t)bhi[4*q+2]*0x01010101u, (int)(uint32_t)bhi[4*q+2]*0x01010101u,
-                (int)(uint32_t)bhi[4*q+3]*0x01010101u, (int)(uint32_t)bhi[4*q+3]*0x01010101u, (int)(uint32_t)bhi[4*q+3]*0x01010101u, (int)(uint32_t)bhi[4*q+3]*0x01010101u);
-            (void)sl; (void)sh; (void)t0; (void)t1; (void)t2; (void)t3; (void)h0; (void)h1; (void)h2; (void)h3;
+/* Each eight-byte input group maps to eight independent 256-bit values.
+ * The four GFNI matrices emit eight output bytes each, including both
+ * extension-field halves in one traversal of the input rows. */
+static void rs32_projection_matrices(const p1_fe_t *eq, int count, const gf128_t map[256],
+                                     __m512i matrices[32][4]) {
+    for (int k = 0; k < count; k++) {
+        uint64_t rows[32] = {0};
+        for (int bit = 0; bit < 8; bit++) {
+            p1_fe_t contribution = p1_mul_base(eq[k], map[1u << bit]);
+            uint8_t bytes[32];
+            memcpy(bytes, &contribution, sizeof(bytes));
+            /* GFNI encodes output bit b in matrix byte 7-b. */
+            for (int j = 0; j < 32; j++)
+                for (int b = 0; b < 8; b++)
+                    rows[j] |= (uint64_t)((bytes[j] >> b) & 1u) << (8*(7-b) + bit);
+        }
+        memcpy(matrices[k], rows, sizeof(rows));
+    }
+}
+
+static void rs32_project_64(const uint8_t *first, const uint8_t *second, int count,
+                            const __m512i matrices[32][4], __m512i low[16], __m512i high[16]) {
+    /* Within each 8 by 8 byte block, change from byte-major to word-major. */
+    const __m512i transpose = _mm512_setr_epi64(
+        0x3830282018100800ULL, 0x3931292119110901ULL, 0x3a322a221a120a02ULL, 0x3b332b231b130b03ULL,
+        0x3c342c241c140c04ULL, 0x3d352d251d150d05ULL, 0x3e362e261e160e06ULL, 0x3f372f271f170f07ULL);
+    const __m512i lower = _mm512_setr_epi64(0,8,1,9,2,10,3,11);
+    const __m512i upper = _mm512_setr_epi64(4,12,5,13,6,14,7,15);
+    /* Stage the strided rows once; the two lane groups share these loads. */
+    __m512i rows[32];
+    for (int k = 0; k < count; k++) {
+        __m512i row = _mm512_load_si512(first + (size_t)k*X_STRIDE);
+        if (second) row = _mm512_xor_si512(row, _mm512_load_si512(second + (size_t)k*X_STRIDE));
+        rows[k] = row;
+    }
+    for (int group = 0; group < 8; group += 4) {
+        __m512i accum[4][4] = {{0}};
+        for (int k = 0; k < count; k++) {
+            for (int h = 0; h < 4; h++) {
+                __m512i word = _mm512_permutexvar_epi64(_mm512_set1_epi64(group+h), rows[k]);
+                for (int j = 0; j < 4; j++)
+                    accum[h][j] = _mm512_xor_si512(accum[h][j],
+                                  _mm512_gf2p8affine_epi64_epi8(word, matrices[k][j], 0));
+            }
+        }
+        for (int h = 0; h < 4; h++) {
+            for (int j = 0; j < 4; j++)
+                accum[h][j] = _mm512_permutexvar_epi8(transpose, accum[h][j]);
+            int i = 2*(group+h);
+            low[i] = _mm512_permutex2var_epi64(accum[h][0], lower, accum[h][1]);
+            low[i+1] = _mm512_permutex2var_epi64(accum[h][0], upper, accum[h][1]);
+            high[i] = _mm512_permutex2var_epi64(accum[h][2], lower, accum[h][3]);
+            high[i+1] = _mm512_permutex2var_epi64(accum[h][2], upper, accum[h][3]);
         }
     }
-    /* Reuse native fast p1_fold_k_bytes_64_strided on XORed temp rows (zero code duplication, peak AVX-512 speed!) */
-    uint8_t xtmp[16 * 64] __attribute__((aligned(64)));
-    for (int k = 0; k < K; k++)
-        _mm512_store_si512(xtmp + (size_t)k * 64u, _mm512_xor_si512(_mm512_load_si512(p0 + (size_t)k*stride), _mm512_load_si512(p1 + (size_t)k*stride)));
-    p1_fold_k_bytes_64_strided(xtmp, 64u, K, lut_lo, lut_hi, out);
 }
 
-static inline void m_fold_k_xor_fast(
-    const uint8_t *p0, const uint8_t *p1, size_t stride, int K,
-    const __m512i lut_lo[32][4], const __m512i lut_hi[32][4], __m512i out[16]
-) {
-    uint8_t xtmp[16 * 64] __attribute__((aligned(64)));
-    for (int k = 0; k < K; k++)
-        _mm512_store_si512(xtmp + (size_t)k * 64u, _mm512_xor_si512(_mm512_load_si512(p0 + (size_t)k*stride), _mm512_load_si512(p1 + (size_t)k*stride)));
-    p1_fold_k_bytes_64_strided(xtmp, 64u, K, lut_lo, lut_hi, out);
-}
-
-static inline void m_fold_k_xor_fast2(
-    const uint8_t *p0, const uint8_t *p1, size_t stride, int K,
-    const __m512i lut_ll[32][4], const __m512i lut_hl[32][4],
-    const __m512i lut_lh[32][4], const __m512i lut_hh[32][4],
-    __m512i out_l[16], __m512i out_h[16]
-) {
-    uint8_t xtmp[16 * 64] __attribute__((aligned(64)));
-    for (int k = 0; k < K; k++)
-        _mm512_store_si512(xtmp + (size_t)k * 64u, _mm512_xor_si512(_mm512_load_si512(p0 + (size_t)k*stride), _mm512_load_si512(p1 + (size_t)k*stride)));
-    p1_fold_k_bytes_64_strided(xtmp, 64u, K, lut_ll, lut_hl, out_l);
-    p1_fold_k_bytes_64_strided(xtmp, 64u, K, lut_lh, lut_hh, out_h);
-}
 
 static void m_proj_stream_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
     (void)scr;
@@ -1625,8 +1826,8 @@ static void m_proj_stream_worker(int tid, int nt, void *vctx, thread_scratch_t *
                     __m512i dul[16], duh[16], dvl[16], dvh[16];
                     for (int p = 0; p < n_pairs; p++) {
                         size_t o0 = (size_t)(2*p*K)*X_STRIDE, o1 = (size_t)((2*p+1)*K)*X_STRIDE;
-                        m_fold_k_xor_fast2(Xr+o0, Xr+o1, X_STRIDE, K, ctx->lutU_ll, ctx->lutU_hl, ctx->lutU_lh, ctx->lutU_hh, dul, duh);
-                        m_fold_k_xor_fast2(Yr+o0, Yr+o1, X_STRIDE, K, ctx->lutV_ll, ctx->lutV_hl, ctx->lutV_lh, ctx->lutV_hh, dvl, dvh);
+                        rs32_project_64(Xr+o0, Xr+o1, K, ctx->u_matrix, dul, duh);
+                        rs32_project_64(Yr+o0, Yr+o1, K, ctx->v_matrix, dvl, dvh);
                         for (int q = 0; q < 16; q++) {
                             __m512i pl, ph, tl, th;
                             m_gf256_mul_fast_x4(dul[q], duh[q], dvl[q], dvh[q], &pl, &ph);
@@ -1638,19 +1839,10 @@ static void m_proj_stream_worker(int tid, int nt, void *vctx, thread_scratch_t *
                     }
                 } else {
                     __m512i u0l[16], u0h[16], u1l[16], u1h[16], v0l[16], v0h[16], v1l[16], v1h[16];
-                    uint8_t buf[32 * 64] __attribute__((aligned(64)));
-                    for (int k = 0; k < 32; k++) _mm512_store_si512(buf + k*64, _mm512_load_si512(Xr + (size_t)k*X_STRIDE));
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutU_ll, ctx->lutU_hl, u0l);
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutU_lh, ctx->lutU_hh, u0h);
-                    for (int k = 0; k < 32; k++) _mm512_store_si512(buf + k*64, _mm512_load_si512(Xr + (size_t)(k+32)*X_STRIDE));
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutU_ll, ctx->lutU_hl, u1l);
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutU_lh, ctx->lutU_hh, u1h);
-                    for (int k = 0; k < 32; k++) _mm512_store_si512(buf + k*64, _mm512_load_si512(Yr + (size_t)k*X_STRIDE));
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutV_ll, ctx->lutV_hl, v0l);
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutV_lh, ctx->lutV_hh, v0h);
-                    for (int k = 0; k < 32; k++) _mm512_store_si512(buf + k*64, _mm512_load_si512(Yr + (size_t)(k+32)*X_STRIDE));
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutV_ll, ctx->lutV_hl, v1l);
-                    p1_fold_k_bytes_64_strided(buf, 64, 32, ctx->lutV_lh, ctx->lutV_hh, v1h);
+                    rs32_project_64(Xr, NULL, 32, ctx->u_matrix, u0l, u0h);
+                    rs32_project_64(Xr + 32u*X_STRIDE, NULL, 32, ctx->u_matrix, u1l, u1h);
+                    rs32_project_64(Yr, NULL, 32, ctx->v_matrix, v0l, v0h);
+                    rs32_project_64(Yr + 32u*X_STRIDE, NULL, 32, ctx->v_matrix, v1l, v1h);
                     size_t dst_r = (size_t)r * (2u * N_HASHES) + 2u * h_base;
                     for (int q = 0; q < 16; q++) {
                         size_t d = dst_r + 8u * (size_t)q;
@@ -1775,6 +1967,81 @@ static void m_proj_low_worker(int tid, int nt, void *vctx, thread_scratch_t *scr
     if (do_p6) for (int b = 0; b < 128; b++) ctx->p_P6[tid][b] = (p1_fe_t){ loc_P6l[b], loc_P6h[b] };
 }
 
+/* Fold the preceding challenge and accumulate this round's message in the
+ * same traversal. Each permutation round owns a disjoint set of hash rows. */
+typedef struct {
+    const gf128_t *ul, *uh, *vl, *vh;
+    gf128_t *out_ul, *out_uh, *out_vl, *out_vh;
+    const p1_fe_t *eq;
+    p1_fe_t previous, s0[N_ROUNDS], sinf[N_ROUNDS];
+    uint32_t count;
+    int use_alt;
+} rs32_high_fold_t;
+
+static inline void rs32_fold_four(const gf128_t *lo, const gf128_t *hi,
+                                  const m_gf256_pre_x4_t *z, __m512i *fl, __m512i *fh) {
+    __m512i el, ol, eh, oh, ml, mh;
+    deinterleave_x4(_mm512_load_si512(lo), _mm512_load_si512(lo + 4), &el, &ol);
+    deinterleave_x4(_mm512_load_si512(hi), _mm512_load_si512(hi + 4), &eh, &oh);
+    m_gf256_mul_pre_x4(z, _mm512_xor_si512(el, ol), _mm512_xor_si512(eh, oh), &ml, &mh);
+    *fl = _mm512_xor_si512(el, ml);
+    *fh = _mm512_xor_si512(eh, mh);
+}
+
+static void rs32_high_fold_worker(int tid, int nt, void *arg, thread_scratch_t *scratch) {
+    (void)scratch;
+    rs32_high_fold_t *ctx = arg;
+    const uint32_t count = ctx->count;
+    m_gf256_pre_x4_t z = m_gf256_prep_x4(ctx->previous);
+    for (int r = tid; r < N_ROUNDS; r += nt) {
+        size_t dst = (size_t)r * count, src = 2 * dst;
+        p1_unred_acc_t a0, ai;
+        p1_acc_zero(&a0); p1_acc_zero(&ai);
+        uint32_t h = 0;
+        for (; h + 4 <= count/2; h += 4) {
+            __m512i ul[2], uh[2], vl[2], vh[2];
+            for (int k = 0; k < 2; k++) {
+                uint32_t pos = 2*h + 4*k;
+                rs32_fold_four(ctx->ul + src + 2*pos, ctx->uh + src + 2*pos, &z, &ul[k], &uh[k]);
+                rs32_fold_four(ctx->vl + src + 2*pos, ctx->vh + src + 2*pos, &z, &vl[k], &vh[k]);
+                _mm512_store_si512(ctx->out_ul + dst + pos, ul[k]);
+                _mm512_store_si512(ctx->out_uh + dst + pos, uh[k]);
+                _mm512_store_si512(ctx->out_vl + dst + pos, vl[k]);
+                _mm512_store_si512(ctx->out_vh + dst + pos, vh[k]);
+            }
+            __m512i eu, ou, euh, ouh, ev, ov, evh, ovh, wl, wh, pl, ph;
+            deinterleave_x4(ul[0], ul[1], &eu, &ou);
+            deinterleave_x4(uh[0], uh[1], &euh, &ouh);
+            deinterleave_x4(vl[0], vl[1], &ev, &ov);
+            deinterleave_x4(vh[0], vh[1], &evh, &ovh);
+            deinterleave_x4(_mm512_loadu_si512(ctx->eq+h), _mm512_loadu_si512(ctx->eq+h+2), &wl, &wh);
+            m_gf256_mul_fast_x4(ctx->use_alt ? ou : eu, ctx->use_alt ? ouh : euh,
+                                ctx->use_alt ? ov : ev, ctx->use_alt ? ovh : evh, &pl, &ph);
+            p1_madd_unred_x4(pl, ph, wl, wh, &a0);
+            m_gf256_mul_fast_x4(_mm512_xor_si512(eu, ou), _mm512_xor_si512(euh, ouh),
+                                _mm512_xor_si512(ev, ov), _mm512_xor_si512(evh, ovh), &pl, &ph);
+            p1_madd_unred_x4(pl, ph, wl, wh, &ai);
+        }
+        p1_fe_t s0 = p1_acc_finish(&a0), si = p1_acc_finish(&ai);
+        for (; h < count/2; h++) {
+            p1_fe_t u[2], v[2];
+            for (int k = 0; k < 2; k++) {
+                uint32_t pos = 2*h+k;
+                size_t j = src + 2*pos;
+                p1_fe_t u0 = {ctx->ul[j], ctx->uh[j]}, u1 = {ctx->ul[j+1], ctx->uh[j+1]};
+                p1_fe_t v0 = {ctx->vl[j], ctx->vh[j]}, v1 = {ctx->vl[j+1], ctx->vh[j+1]};
+                u[k] = p1_add(u0, p1_mul(ctx->previous, p1_add(u0, u1)));
+                v[k] = p1_add(v0, p1_mul(ctx->previous, p1_add(v0, v1)));
+                ctx->out_ul[dst+pos] = u[k].lo; ctx->out_uh[dst+pos] = u[k].hi;
+                ctx->out_vl[dst+pos] = v[k].lo; ctx->out_vh[dst+pos] = v[k].hi;
+            }
+            s0 = p1_add(s0, p1_mul(ctx->eq[h], p1_mul(u[ctx->use_alt], v[ctx->use_alt])));
+            si = p1_add(si, p1_mul(ctx->eq[h], p1_mul(p1_add(u[0], u[1]), p1_add(v[0], v[1]))));
+        }
+        ctx->s0[r] = s0; ctx->sinf[r] = si;
+    }
+}
+
 /* ==================== 4. STAGE 4: SINGLE-PASS 256-BIT O1, FAST BRIDGE, 7R/RADIX/LEGACY, COMMON-MASK WIRING ==================== */
 /* Workload descriptor (public, application-independent):
  *   wl_mode=0: Independent permutations
@@ -1830,6 +2097,10 @@ static inline void m_mul_accum_64(const p1_fe_t tmp[64], __m512i ehl, __m512i eh
     }
 }
 
+#ifdef MITHRIL_O1_PARITY
+#include "o1/dense_cpu.h"
+#endif
+
 typedef struct {
     int            wl_mode;
     const uint8_t *polys[N_POLYS];
@@ -1839,6 +2110,9 @@ typedef struct {
     const p1_fe_t *W_link_O;    /* [512] full (wl=1,2) or lo32 (wl=3) */
     const p1_fe_t *eq_hh_z, *eq_lM0, *eq_lM1, *eq_lO;
     p1_fe_t        partial_s[MAX_WORKERS][128];
+#ifdef MITHRIL_O1_PARITY
+    o1_row_bits packed_weights[256];
+#endif
 } m_o1_ctx_t;
 
 static void m_o1_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
@@ -1853,11 +2127,15 @@ static void m_o1_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
         __m512i ehl = gf128_bcast_x4(ctx->eq_hh_z[hh].lo), ehh = gf128_bcast_x4(ctx->eq_hh_z[hh].hi);
         uint32_t v_base = hh << 11;
         for (int half = 0; half < 2; half++) {
+#ifdef MITHRIL_O1_PARITY
+            o1_project_half(ctx->polys, hh, half, ctx->packed_weights, tmp);
+#else
             memset(bkt, 0, sizeof(bkt));
             for (int m = 0; m < N_POLYS; m++)
                 m_bkt_accum_512((const uint64_t *)ctx->polys[m] + (size_t)v_base*2u + (size_t)half,
                                 (const __m256i *)(ctx->W_az + (size_t)m * 2048u), 2048u, bkt);
             for (int b = 0; b < 8; b++) m_collapse_256_fast(bkt[b], &tmp[b * 8]);
+#endif
             m_mul_accum_64(tmp, ehl, ehh, ps + half * 64);
 
             if (ctx->wl_mode != 0) {
@@ -1926,7 +2204,7 @@ static void m_pk_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
         p1_fe_t sg = m_dot_fe_base_128(cgl, cgh, g_m_beta_dual);
         p1_fe_t sd = m_dot_fe_base_128(cdl, cdh, g_beta);
         ctx->s_g[k] = sg; ctx->p_k[k] = p1_mul(sg, sd);
-        if (step + 1 < s1) { m_apply_frob_128(cgl, cgh, &g_m_frob_sq1); m_apply_frob_128(cdl, cdh, &g_m_frob_sq1); }
+        if (step + 1 < s1) { m_square_128(cgl, cgh); m_square_128(cdl, cdh); }
     }
 }
 
@@ -1976,6 +2254,7 @@ typedef struct {
     const p1_frob_lut_t *fb;
     gf128_t             *T_lo[N_POLYS], *E_lo[N_POLYS], *E_hi[N_POLYS];
     p1_fe_t              p_s0[MAX_WORKERS], p_s1[MAX_WORKERS], p_s2[MAX_WORKERS];
+    int accumulate_odd;
 } m_o2_ctx_t;
 
 static void m_o2_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
@@ -2019,6 +2298,14 @@ static void m_o2_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
                     }
                 }
                 p1_apply_frob256_16x_soa(wal, wah, ctx->fb, eol, eoh);
+#if P1_LOG_HASHES == 18
+                /* The first fold reuses the converted terms and weights after the challenge. */
+                for (int k = 0; k < 4; k++) {
+                    _mm512_stream_si512((__m512i *)&ctx->T_lo[m][blk + 4*k], t_out[k]);
+                    _mm512_stream_si512((__m512i *)&ctx->E_lo[m][blk + 4*k], eol[k]);
+                    _mm512_stream_si512((__m512i *)&ctx->E_hi[m][blk + 4*k], eoh[k]);
+                }
+#endif
                 for (int pair = 0; pair < 4; pair += 2) {
                     __m512i tev, tod, eel, eol2, eeh, eoh2;
                     deinterleave_x4(t_out[pair], t_out[pair+1], &tev, &tod);
@@ -2026,13 +2313,19 @@ static void m_o2_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
                     deinterleave_x4(eoh[pair], eoh[pair+1], &eeh, &eoh2);
                     __m512i td = _mm512_xor_si512(tev, tod);
                     gf128_madd_unred_x4(tev, eel,  &a0_lo, &a0_hi); gf128_madd_unred_x4(tev, eeh,  &b0_lo, &b0_hi);
-                    gf128_madd_unred_x4(tod, eol2, &a1_lo, &a1_hi); gf128_madd_unred_x4(tod, eoh2, &b1_lo, &b1_hi);
+                    if (ctx->accumulate_odd) {
+                        gf128_madd_unred_x4(tod, eol2, &a1_lo, &a1_hi);
+                        gf128_madd_unred_x4(tod, eoh2, &b1_lo, &b1_hi);
+                    }
                     gf128_madd_unred_x4(td, _mm512_xor_si512(eel, eol2), &a2_lo, &a2_hi);
                     gf128_madd_unred_x4(td, _mm512_xor_si512(eeh, eoh2), &b2_lo, &b2_hi);
                 }
             }
         }
     }
+#if P1_LOG_HASHES == 18
+    _mm_sfence();
+#endif
     ctx->p_s0[tid] = (p1_fe_t){ gf128_hsum_x4(gf128_reduce_x4(a0_lo,a0_hi)), gf128_hsum_x4(gf128_reduce_x4(b0_lo,b0_hi)) };
     ctx->p_s1[tid] = (p1_fe_t){ gf128_hsum_x4(gf128_reduce_x4(a1_lo,a1_hi)), gf128_hsum_x4(gf128_reduce_x4(b1_lo,b1_hi)) };
     ctx->p_s2[tid] = (p1_fe_t){ gf128_hsum_x4(gf128_reduce_x4(a2_lo,a2_hi)), gf128_hsum_x4(gf128_reduce_x4(b2_lo,b2_hi)) };
@@ -2049,6 +2342,7 @@ typedef struct {
     const p1_frob_lut_t *fb;
     p1_fe_t              ch;
     gf128_t             *T_lo_out[N_POLYS], *T_hi_out[N_POLYS], *E_lo_out[N_POLYS], *E_hi_out[N_POLYS];
+    gf128_t             *const *weight_lo, *const *weight_hi, *const *term_lo;
     p1_fe_t              p_s0[MAX_WORKERS], p_s2[MAX_WORKERS];
 } m_o2_fold1_ctx_t;
 
@@ -2078,9 +2372,19 @@ static void m_o2_fold1_worker(int tid, int nt, void *vctx, thread_scratch_t *scr
             for (uint32_t u = 0; u < 2048; u += 16) {
                 uint32_t blk = v_base + u;
                 uint32_t o   = blk >> 1;
-                __m512i pin[4] = { _mm512_load_si512(&pm512[(blk>>2)+0]), _mm512_load_si512(&pm512[(blk>>2)+1]),
-                                   _mm512_load_si512(&pm512[(blk>>2)+2]), _mm512_load_si512(&pm512[(blk>>2)+3]) };
-                __m512i t_out[4]; apply_vpshufb_16x_zmm4(pin, g_beta_vpshufb_lo, g_beta_vpshufb_hi, t_out);
+                __m512i t_out[4];
+#if P1_LOG_HASHES == 18
+                __m512i eol[4], eoh[4];
+                for (int k = 0; k < 4; k++) {
+                    uint32_t offset = blk + 4u*k;
+                    t_out[k] = _mm512_load_si512(ctx->term_lo[m] + offset);
+                    eol[k] = _mm512_load_si512(ctx->weight_lo[m] + offset);
+                    eoh[k] = _mm512_load_si512(ctx->weight_hi[m] + offset);
+                }
+#else
+                __m512i pin[4];
+                for (int k = 0; k < 4; k++) pin[k] = _mm512_load_si512(pm512 + (blk >> 2) + k);
+                apply_vpshufb_16x_zmm4(pin, g_beta_vpshufb_lo, g_beta_vpshufb_hi, t_out);
                 __m512i wal[4], wah[4], wrl, wrh, eol[4], eoh[4];
                 for (int k = 0; k < 4; k++) {
                     m_gf256_mul_pre_x4(&ehzp, _mm512_load_si512(&wpzl[u+4*k]), _mm512_load_si512(&wpzh[u+4*k]), &wal[k], &wah[k]);
@@ -2095,6 +2399,7 @@ static void m_o2_fold1_worker(int tid, int nt, void *vctx, thread_scratch_t *scr
                     }
                 }
                 p1_apply_frob256_16x_soa(wal, wah, ctx->fb, eol, eoh);
+#endif
                 __m512i tl[2], th[2], el[2], eh[2];
                 for (int hf = 0; hf < 2; hf++) {
                     __m512i t0l, t1l, e0l, e1l, e0h, e1h, ml, mh;
@@ -2141,6 +2446,8 @@ typedef struct {
     p1_fe_t W_link_M0[512], W_link_M1[512], W_link_O[512];
 } m_s4_weights_t;
 
+#include "mithril_dense_weights.h"
+
 static void m_build_s4_weights(
     int wl_mode, p1_fe_t eta, p1_fe_t kappa_l, p1_fe_t tau_l,
     const p1_fe_t gam[N_ROUNDS], const p1_fe_t a_j[N_ROUNDS],
@@ -2171,20 +2478,6 @@ static void m_build_s4_weights(
         if (j + 1 < N_ROUNDS) W->c_msr_r[j + 1] = p1_mul_base(tWj[j + 1], g_m_theta);
     }
 
-    for (int s = 0; s < 12; s++) {
-        p1_fe_t bd_z[8], bm_z[8], bd_r[8], bs_r[8];
-        for (int b = 0; b < 8; b++) {
-            bd_z[b] = p1_add(p1_mul_base(W->c_b1_z[s], IOTA16_BASIS[b]),
-                             p1_add(p1_mul_base(W->c_b1sq_z[s], g_m_b1_sq[b]), p1_mul_base(W->c_b1sr_z[s], g_m_b1_sr[b])));
-            bm_z[b] = p1_mul_base(W->c_m1_z[s], g_omega_tilde[b]);
-            bd_r[b] = p1_add(p1_mul_base(W->c_b1_r[s], IOTA16_BASIS[b]), p1_mul_base(W->c_b1sr_r[s], g_m_b1_sr[b]));
-            bs_r[b] = p1_mul_base(W->c_msr_r[s], g_m_b2_sr[b]);
-        }
-        for (int c = 0; c < 64; c++) for (int b = 0; b < 8; b++) {
-            W->az_scb[s][c][b] = p1_add(p1_mul(W->eq_c[c], bd_z[b]), p1_mul(W->W_mix[c], bm_z[b]));
-            W->ar_scb[s][c][b] = p1_add(p1_mul(W->eq_c[c], bd_r[b]), p1_mul(W->W_mix_sr[c], bs_r[b]));
-        }
-    }
 
     if (wl_mode != 0) {
         int log_grp = P1_LOG_HH - 4; /* 2 at 8K, 3 at 16K, 5 at 64K, 7 at 262K */
@@ -2528,14 +2821,33 @@ static size_t rs32_serialize_lossless(
 typedef struct { double s1, s2_pack, s2_enc, s2, s3a, s4, s5_f0, s5_fri, s5_replay, s5, ser, total; } rs32_prof_t;
 typedef struct { double dec_zc, rs_frob, fri_mp, total; } rs32_vprof_t;
 
-static void rs32_commit_tree0(ccd_pool_t *pool, rs32_mem_t *m, int use_uniform, uint8_t root_out[32], double *t_pack, double *t_enc) {
+static rs32_pack_ctx_t rs32_pack_context(rs32_mem_t *m) {
+    return (rs32_pack_ctx_t){ m->polys, m->src_lo0, m->src_lo1, m->src_hi0, m->src_hi1 };
+}
+
+typedef struct {
+    p1_wit_ctx_t witness;
+    rs32_pack_ctx_t pack;
+} rs32_witness_pack_t;
+
+static void rs32_witness_pack_worker(int tid, int nt, void *ptr, thread_scratch_t *scr) {
+    rs32_witness_pack_t *ctx = ptr;
+    /* Both existing workers partition the same polynomial rows. Run them on
+     * one four-block slice at a time while its witness is still cache-hot. */
+    const int chunks = P1_N_HH / 4;
+    int first = (uint64_t)chunks * tid / nt, end = (uint64_t)chunks * (tid + 1) / nt;
+    for (int chunk = first; chunk < end; chunk++) {
+        p1_stage1_worker(chunk, chunks, &ctx->witness, scr);
+        rs32_pack_worker(chunk, chunks, &ctx->pack, scr);
+    }
+}
+
+static void rs32_commit_tree0(ccd_pool_t *pool, rs32_mem_t *m, int use_uniform, int already_packed, uint8_t root_out[32], double *t_pack, double *t_enc) {
     double t0 = now_sec();
-    rs32_pack_ctx_t pk = { { m->polys[0], m->polys[1], m->polys[2] },
-                           { m->src_lo0[0], m->src_lo0[1], m->src_lo0[2] },
-                           { m->src_lo1[0], m->src_lo1[1], m->src_lo1[2] },
-                           { m->src_hi0[0], m->src_hi0[1], m->src_hi0[2] },
-                           { m->src_hi1[0], m->src_hi1[1], m->src_hi1[2] } };
-    pool_run(pool, rs32_pack_worker, &pk);
+    if (!already_packed) {
+        rs32_pack_ctx_t pk = rs32_pack_context(m);
+        pool_run(pool, rs32_pack_worker, &pk);
+    }
     double t1 = now_sec();
     for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
         rs32_upper_ctx_t up = { use_uniform, cid,
@@ -2550,10 +2862,10 @@ static void rs32_commit_tree0(ccd_pool_t *pool, rs32_mem_t *m, int use_uniform, 
             m->tree0, NULL, NULL, 0, NULL };
         pool_run(pool, rs32_lower_worker, &lo);
     }
-    rs32_build_merkle_upper(m->tree0, N_LEAVES0, N_LEAVES0 >> 11);
+    rs32_build_merkle_upper(m->tree0, N_LEAVES0, N_LEAVES0 >> RS32_SLAB_B);
     memcpy(root_out, m->tree0[1], 32);
     double t2 = now_sec();
-    if (t_pack) *t_pack = (t1 - t0) * 1e3;
+    if (t_pack) *t_pack = already_packed ? 0.0 : (t1 - t0) * 1e3;
     if (t_enc)  *t_enc  = (t2 - t1) * 1e3;
 }
 
@@ -2586,12 +2898,18 @@ static size_t rs32_prove(
 
     /* STAGE 1: Witness Generation */
     p1_wit_ctx_t wc = { m->inputs, m->X_bytes, m->Y_bytes, { m->polys[0], m->polys[1], m->polys[2] } };
-    pool_run(pool, p1_stage1_worker, &wc);
+    const int pack_with_witness = P1_LOG_HASHES == 18;
+    if (pack_with_witness) {
+        rs32_witness_pack_t ctx = { wc, rs32_pack_context(m) };
+        pool_run(pool, rs32_witness_pack_worker, &ctx);
+    } else {
+        pool_run(pool, p1_stage1_worker, &wc);
+    }
     double t1 = now_sec();
 
     /* STAGE 2: Blocked GF(2^32) Commitment (768 B standard single-chunk BLAKE3 leaves!) */
     double tp = 0, te = 0;
-    rs32_commit_tree0(pool, m, use_uniform, pf->commit_root, &tp, &te);
+    rs32_commit_tree0(pool, m, use_uniform, pack_with_witness, pf->commit_root, &tp, &te);
     double t2 = now_sec();
 
     /* HARDENED FIAT-SHAMIR CONTRACT: bind full protocol geometry header BEFORE commit_root! */
@@ -2650,14 +2968,11 @@ static size_t rs32_prove(
     }
     /* R3, R4 (delta-only) + R5 (materialize U, V) */
     for (int rk = 3; rk <= 5; rk++) {
-        int K = 1 << rk; p1_fe_t ef[32]; gf128_t efl[32], efh[32]; p1_build_eq_lsb(z_zc, rk, ef);
-        for (int i=0;i<K;i++){efl[i]=ef[i].lo; efh[i]=ef[i].hi;}
+        int K = 1 << rk; p1_fe_t ef[32]; p1_build_eq_lsb(z_zc, rk, ef);
         sc->X_bytes=m->X_bytes; sc->Y_bytes=m->Y_bytes; sc->wh_j=wh_j; sc->rk=rk;
         sc->Ul_out=m->X_al; sc->Uh_out=m->X_ah; sc->Vl_out=m->Y_al; sc->Vh_out=m->Y_ah;
-        m_build_vpshufb_map_lut(efl, K, g_m_map_x, sc->lutU_ll, sc->lutU_hl);
-        m_build_vpshufb_map_lut(efh, K, g_m_map_x, sc->lutU_lh, sc->lutU_hh);
-        m_build_vpshufb_map_lut(efl, K, g_m_map_V, sc->lutV_ll, sc->lutV_hl);
-        m_build_vpshufb_map_lut(efh, K, g_m_map_V, sc->lutV_lh, sc->lutV_hh);
+        rs32_projection_matrices(ef, K, g_m_map_x, sc->u_matrix);
+        rs32_projection_matrices(ef, K, g_m_map_V, sc->v_matrix);
         pool_run(pool, m_proj_stream_worker, sc);
         int nb = 1 << (12 - rk), use_alt = p1_eq(r_zc[rk], p1_zero());
         for (int b=0;b<nb;b++){p1_fe_t s=p1_zero(); for(int t=0;t<nt;t++) s=p1_add(s,sc->p_G[t][b]); G_arr[b]=s;}
@@ -2688,20 +3003,7 @@ static size_t rs32_prove(
     free(lc); free(sc); free(G_arr); free(J_arr); free(eq_low_buf); free(wl); free(wh_j); free(eq_r_hi);
 
     /* R13..LOG_ZC-1: High-hash axes + implicit K_carry */
-    p1_fe_t *U_hi = (p1_fe_t *)p1_alloc64((size_t)(N_ROUNDS * P1_N_HH) * sizeof(p1_fe_t));
-    p1_fe_t *V_hi = (p1_fe_t *)p1_alloc64((size_t)(N_ROUNDS * P1_N_HH) * sizeof(p1_fe_t));
     p1_fe_t *eq_rh = (p1_fe_t *)p1_alloc64((size_t)P1_N_HH * sizeof(p1_fe_t));
-    p1_fe_t z12 = z_zc[12];
-    for (int r = 0; r < N_ROUNDS; r++) {
-        const gf128_t *ucl_r=Ucl+(size_t)r*(2u*P1_N_HH), *uch_r=Uch+(size_t)r*(2u*P1_N_HH);
-        const gf128_t *vcl_r=Vcl+(size_t)r*(2u*P1_N_HH), *vch_r=Vch+(size_t)r*(2u*P1_N_HH);
-        for (uint32_t H = 0; H < P1_N_HH; H++) {
-            p1_fe_t u0={ucl_r[2*H],uch_r[2*H]}, u1={ucl_r[2*H+1],uch_r[2*H+1]};
-            p1_fe_t v0={vcl_r[2*H],vch_r[2*H]}, v1={vcl_r[2*H+1],vch_r[2*H+1]};
-            U_hi[(size_t)r*P1_N_HH+H] = p1_add(u0, p1_mul(z12, p1_add(u0, u1)));
-            V_hi[(size_t)r*P1_N_HH+H] = p1_add(v0, p1_mul(z12, p1_add(v0, v1)));
-        }
-    }
     p1_fe_t K_carry = p1_one();
     uint32_t cur_H = P1_N_HH;
     for (int rk = 13; rk < LOG_ZC; rk++) {
@@ -2709,32 +3011,32 @@ static size_t rs32_prove(
         if (rem == 0) eq_rh[0] = p1_one(); else p1_build_eq_lsb(r_zc + rk + 1, rem, eq_rh);
         uint32_t half = cur_H >> 1;
         p1_fe_t q0 = p1_zero(), qinf = p1_zero();
+        rs32_high_fold_t fold = {
+            .ul=Ucl, .uh=Uch, .vl=Vcl, .vh=Vch,
+            .out_ul=Unl, .out_uh=Unh, .out_vl=Vnl, .out_vh=Vnh,
+            .eq=eq_rh, .previous=z_zc[rk-1], .count=cur_H, .use_alt=use_alt
+        };
+        if (half >= 32) pool_run(pool, rs32_high_fold_worker, &fold);
+        else rs32_high_fold_worker(0, 1, &fold, NULL);
         for (int r = 0; r < N_ROUNDS; r++) {
-            p1_fe_t *Ur = U_hi + (size_t)r * P1_N_HH, *Vr = V_hi + (size_t)r * P1_N_HH;
-            p1_fe_t s0 = p1_zero(), sinf = p1_zero();
-            for (uint32_t h = 0; h < half; h++) {
-                p1_fe_t u0=Ur[2*h], u1=Ur[2*h+1], v0=Vr[2*h], v1=Vr[2*h+1];
-                p1_fe_t ue=use_alt?u1:u0, ve=use_alt?v1:v0;
-                s0   = p1_add(s0,   p1_mul(eq_rh[h], p1_mul(ue, ve)));
-                sinf = p1_add(sinf, p1_mul(eq_rh[h], p1_mul(p1_add(u0,u1), p1_add(v0,v1))));
-            }
-            q0 = p1_add(q0, p1_mul(gam[r], s0)); qinf = p1_add(qinf, p1_mul(gam[r], sinf));
+            q0 = p1_add(q0, p1_mul(gam[r], fold.s0[r]));
+            qinf = p1_add(qinf, p1_mul(gam[r], fold.sinf[r]));
         }
         pf->zc_q0[rk] = q0; pf->zc_qinf[rk] = qinf;
         p1_fe_t msg[2] = { q0, qinf }; qrom_fs_absorb(&fs, msg, sizeof(msg));
         p1_fe_t z = p1_fs_squeeze(&fs, 100u + (uint32_t)rk); z_zc[rk] = z;
         K_carry = p1_mul(K_carry, use_alt ? p1_add(p1_one(), z) : p1_mul(z, p1_inv(r_zc[rk])));
-        for (int r = 0; r < N_ROUNDS; r++) {
-            p1_fe_t *Ur = U_hi + (size_t)r * P1_N_HH, *Vr = V_hi + (size_t)r * P1_N_HH;
-            for (uint32_t h = 0; h < half; h++) {
-                Ur[h] = p1_add(Ur[2*h], p1_mul(z, p1_add(Ur[2*h], Ur[2*h+1])));
-                Vr[h] = p1_add(Vr[2*h], p1_mul(z, p1_add(Vr[2*h], Vr[2*h+1])));
-            }
-        }
+        gf128_t *tmp = Ucl; Ucl = Unl; Unl = tmp;
+        tmp = Uch; Uch = Unh; Unh = tmp;
+        tmp = Vcl; Vcl = Vnl; Vnl = tmp;
+        tmp = Vch; Vch = Vnh; Vnh = tmp;
         cur_H = half;
     }
-    for (int r = 0; r < N_ROUNDS; r++) pf->U_claim[r] = U_hi[(size_t)r * P1_N_HH];
-    free(eq_rh); free(V_hi); free(U_hi);
+    for (int r = 0; r < N_ROUNDS; r++) {
+        p1_fe_t u0 = {Ucl[2*r], Uch[2*r]}, u1 = {Ucl[2*r+1], Uch[2*r+1]};
+        pf->U_claim[r] = p1_add(u0, p1_mul(z_zc[LOG_ZC-1], p1_add(u0, u1)));
+    }
+    free(eq_rh);
     qrom_fs_absorb(&fs, pf->U_claim, sizeof(pf->U_claim));
     double t3 = now_sec();
 
@@ -2745,6 +3047,7 @@ static size_t rs32_prove(
     m_s4_weights_t *W = (m_s4_weights_t *)p1_alloc64(sizeof(m_s4_weights_t));
     p1_fe_t pub_const, w_pub_unsc;
     m_build_s4_weights(wl_mode, eta, kappa_l, tau_l, gam, pf->U_claim, K_carry, z_zc, r_zc, W, &pub_const, &w_pub_unsc);
+    m_build_dense_weights(W);
     p1_fe_t *W_az  = (p1_fe_t *)p1_alloc64((size_t)(N_POLYS * 2048u) * sizeof(p1_fe_t));
     gf128_t *Wpr_l = (gf128_t *)p1_alloc64((size_t)(N_POLYS * 2048u) * sizeof(gf128_t));
     gf128_t *Wpr_h = (gf128_t *)p1_alloc64((size_t)(N_POLYS * 2048u) * sizeof(gf128_t));
@@ -2770,6 +3073,9 @@ static size_t rs32_prove(
     o1c->wl_mode = wl_mode; for (int p=0;p<N_POLYS;p++) o1c->polys[p]=m->polys[p];
     o1c->W_az = W_az; o1c->W_link_M0 = W->W_link_M0; o1c->W_link_M1 = W->W_link_M1; o1c->W_link_O = W->W_link_O;
     o1c->eq_hh_z = W->eq_hh_z; o1c->eq_lM0 = W->eq_lM0; o1c->eq_lM1 = W->eq_lM1; o1c->eq_lO = W->eq_lO;
+#ifdef MITHRIL_O1_PARITY
+    o1_pack_weights(W_az, o1c->packed_weights);
+#endif
     pool_run(pool, m_o1_worker, o1c);
     p1_fe_t d_part[128], ep10 = p1_one();
     for (int k = 0; k < 10; k++) ep10 = p1_mul(ep10, eta);
@@ -2780,6 +3086,7 @@ static size_t rs32_prove(
     }
     free(o1c); free(W_az);
 
+    p1_fe_t radix_claim = p1_zero();
     if (rs_mode == 0) {
         memcpy(pf->rs_data, d_part, 128 * sizeof(p1_fe_t));
         qrom_fs_absorb(&fs, pf->rs_data, 128 * sizeof(p1_fe_t));
@@ -2808,6 +3115,12 @@ static size_t rs32_prove(
                     for (int s=0;s<b;s++){sig_g[(b-1)-s]=cur; cur=p1_sq(cur);}
                     for (int k=0;k<b;k++) U[k] = p1_add(U[k], p1_mul(sig_g[k], U[j*b + k]));
                 }
+            } else {
+                /* Evaluating the final radix block at gr gives the initial
+                 * witness-sumcheck claim, the sum of the even and odd terms. */
+                radix_claim = U[g - 1];
+                for (int j = g - 2; j >= 0; j--)
+                    radix_claim = p1_add(U[j], p1_mul(gr, radix_claim));
             }
             cur_n = b;
         }
@@ -2821,9 +3134,11 @@ static size_t rs32_prove(
         Wlm0_l, Wlm0_h, Wlm1_l, Wlm1_h, Wlo_l, Wlo_h, W->eq_hh_z, W->eq_hh_r, W->eq_lM0, W->eq_lM1, W->eq_lO, m->fb,
         { m->Tl_a[0], m->Tl_a[1], m->Tl_a[2] }, { m->El_a[0], m->El_a[1], m->El_a[2] }, { m->Eh_a[0], m->Eh_a[1], m->Eh_a[2] }
     };
+    o2.accumulate_odd = (rs_mode == 0);
     pool_run(pool, m_o2_worker, &o2);
     p1_fe_t s0=p1_zero(), s1=p1_zero(), s2=p1_zero();
     for (int t = 0; t < nt; t++) { s0=p1_add(s0,o2.p_s0[t]); s1=p1_add(s1,o2.p_s1[t]); s2=p1_add(s2,o2.p_s2[t]); }
+    if (rs_mode != 0) s1 = p1_add(radix_claim, s0);
     pf->wsc_s0[0]=s0; pf->wsc_s1[0]=s1; pf->wsc_s2[0]=s2;
     p1_fe_t z_open[LOG_OUTER];
     p1_fe_t wsc_claim = p1_add(s0, s1);
@@ -2838,7 +3153,8 @@ static size_t rs32_prove(
             z_open[0],
             { (1==LOG_INTERLEAVE)?m->T_row_l[0]:m->Tl_b[0], (1==LOG_INTERLEAVE)?m->T_row_l[1]:m->Tl_b[1], (1==LOG_INTERLEAVE)?m->T_row_l[2]:m->Tl_b[2] },
             { (1==LOG_INTERLEAVE)?m->T_row_h[0]:m->Th_b[0], (1==LOG_INTERLEAVE)?m->T_row_h[1]:m->Th_b[1], (1==LOG_INTERLEAVE)?m->T_row_h[2]:m->Th_b[2] },
-            { m->El_b[0], m->El_b[1], m->El_b[2] }, { m->Eh_b[0], m->Eh_b[1], m->Eh_b[2] }
+            { m->El_b[0], m->El_b[1], m->El_b[2] }, { m->Eh_b[0], m->Eh_b[1], m->Eh_b[2] },
+            m->El_a, m->Eh_a, m->Tl_a
         };
         pool_run(pool, m_o2_fold1_worker, &f1);
         s0 = s2 = p1_zero();
@@ -2953,27 +3269,68 @@ static size_t rs32_prove(
     pf->nu0 = m_dedup_sort(pf->raw_q, n_queries, pf->u0_idx);
     double t5_fri = now_sec();
 
-    /* Selective Slab Replay: regenerate ONLY coset slabs containing queried leaf0s! */
-    for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
-        uint8_t hit[RS32_N_SLABS]; memset(hit, 0, sizeof(hit));
-        uint32_t c_lo = (cid << LOG_K) >> 1, c_hi = c_lo + (N_K >> 1);
-        int any = 0;
-        for (uint32_t q = 0; q < pf->nu0; q++) {
-            uint32_t idx = pf->u0_idx[q];
-            if (idx >= c_lo && idx < c_hi) { hit[(idx - c_lo) >> (RS32_SLAB_B - 1)] = 1; any = 1; }
+    /* Selective Slab Replay: fused single-read 4-coset path when total_hits <= RS32_N_SLABS */
+    {
+        uint32_t total_hits = 0;
+        uint8_t hit_all[RS32_N_COSETS][RS32_N_SLABS]; memset(hit_all, 0, sizeof(hit_all));
+        uint8_t coset_any[RS32_N_COSETS]; memset(coset_any, 0, sizeof(coset_any));
+        for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
+            uint32_t c_lo = (cid << LOG_K) >> 1, c_hi = c_lo + (N_K >> 1);
+            for (uint32_t q = 0; q < pf->nu0; q++) {
+                uint32_t idx = pf->u0_idx[q];
+                if (idx >= c_lo && idx < c_hi) {
+                    uint32_t sl = (idx - c_lo) >> (RS32_SLAB_B - 1);
+                    if (!hit_all[cid][sl]) { hit_all[cid][sl] = 1; total_hits++; coset_any[cid] = 1; }
+                }
+            }
         }
-        if (!any) continue;
-        rs32_upper_ctx_t up = { use_uniform, cid,
-            { m->src_lo0[0], m->src_lo0[1], m->src_lo0[2] }, { m->src_lo1[0], m->src_lo1[1], m->src_lo1[2] },
-            { m->src_hi0[0], m->src_hi0[1], m->src_hi0[2] }, { m->src_hi1[0], m->src_hi1[1], m->src_hi1[2] },
-            { m->ws_lo0[0],  m->ws_lo0[1],  m->ws_lo0[2]  }, { m->ws_lo1[0],  m->ws_lo1[1],  m->ws_lo1[2]  },
-            { m->ws_hi0[0],  m->ws_hi0[1],  m->ws_hi0[2]  }, { m->ws_hi1[0],  m->ws_hi1[1],  m->ws_hi1[2]  }, hit };
-        pool_run(pool, rs32_upper_worker, &up);
-        rs32_lower_ctx_t lo = { use_uniform, 1, cid,
-            { m->ws_lo0[0],  m->ws_lo0[1],  m->ws_lo0[2]  }, { m->ws_lo1[0],  m->ws_lo1[1],  m->ws_lo1[2]  },
-            { m->ws_hi0[0],  m->ws_hi0[1],  m->ws_hi0[2]  }, { m->ws_hi1[0],  m->ws_hi1[1],  m->ws_hi1[2]  },
-            NULL, hit, pf->u0_idx, pf->nu0, pf->u0_leaf0 };
-        pool_run(pool, rs32_lower_worker, &lo);
+        int all_f16_up = !use_uniform;
+        if (all_f16_up) {
+            for (uint32_t cid = 0; cid < RS32_N_COSETS && all_f16_up; cid++) {
+                uint32_t x_coset = cid << LOG_K;
+                for (int i = LOG_K - 1; i >= RS32_SLAB_B && all_f16_up; i--) {
+                    uint32_t stride = 1u << (i - RS32_SLAB_B + 1);
+                    for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride)
+                        if (!g_tw_stage[i][(x_coset | (blk << RS32_SLAB_B)) >> (i + 1)].is_small) { all_f16_up = 0; break; }
+                }
+            }
+        }
+        if (all_f16_up && total_hits > 0 && total_hits <= RS32_N_SLABS) {
+            rs32_replay4_ctx_t r4 = {
+                { m->src_lo0[0], m->src_lo0[1], m->src_lo0[2] }, { m->src_lo1[0], m->src_lo1[1], m->src_lo1[2] },
+                { m->src_hi0[0], m->src_hi0[1], m->src_hi0[2] }, { m->src_hi1[0], m->src_hi1[1], m->src_hi1[2] },
+                { m->ws_lo0[0],  m->ws_lo0[1],  m->ws_lo0[2]  }, { m->ws_lo1[0],  m->ws_lo1[1],  m->ws_lo1[2]  },
+                { m->ws_hi0[0],  m->ws_hi0[1],  m->ws_hi0[2]  }, { m->ws_hi1[0],  m->ws_hi1[1],  m->ws_hi1[2]  },
+                {{0}}, {0}, total_hits, {0}, {0}, pf->u0_idx, pf->nu0, pf->u0_leaf0
+            };
+            uint32_t sid = 0;
+            for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
+                r4.coset_any[cid] = coset_any[cid];
+                for (uint32_t sl = 0; sl < RS32_N_SLABS; sl++) {
+                    if (hit_all[cid][sl]) {
+                        r4.slot_map[cid][sl] = (uint16_t)sid;
+                        r4.slot_cid[sid] = cid; r4.slot_slab[sid] = sl; sid++;
+                    } else r4.slot_map[cid][sl] = 0xFFFFu;
+                }
+            }
+            pool_run(pool, rs32_upper_replay4_worker, &r4);
+            pool_run(pool, rs32_lower_replay4_worker, &r4);
+        } else {
+            for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
+                if (!coset_any[cid]) continue;
+                rs32_upper_ctx_t up = { use_uniform, cid,
+                    { m->src_lo0[0], m->src_lo0[1], m->src_lo0[2] }, { m->src_lo1[0], m->src_lo1[1], m->src_lo1[2] },
+                    { m->src_hi0[0], m->src_hi0[1], m->src_hi0[2] }, { m->src_hi1[0], m->src_hi1[1], m->src_hi1[2] },
+                    { m->ws_lo0[0],  m->ws_lo0[1],  m->ws_lo0[2]  }, { m->ws_lo1[0],  m->ws_lo1[1],  m->ws_lo1[2]  },
+                    { m->ws_hi0[0],  m->ws_hi0[1],  m->ws_hi0[2]  }, { m->ws_hi1[0],  m->ws_hi1[1],  m->ws_hi1[2]  }, hit_all[cid] };
+                pool_run(pool, rs32_upper_worker, &up);
+                rs32_lower_ctx_t lo = { use_uniform, 1, cid,
+                    { m->ws_lo0[0],  m->ws_lo0[1],  m->ws_lo0[2]  }, { m->ws_lo1[0],  m->ws_lo1[1],  m->ws_lo1[2]  },
+                    { m->ws_hi0[0],  m->ws_hi0[1],  m->ws_hi0[2]  }, { m->ws_hi1[0],  m->ws_hi1[1],  m->ws_hi1[2]  },
+                    NULL, hit_all[cid], pf->u0_idx, pf->nu0, pf->u0_leaf0 };
+                pool_run(pool, rs32_lower_worker, &lo);
+            }
+        }
     }
     double t5 = now_sec();
     size_t wlen = rs32_serialize_lossless(pf, m, wire_out, wire_cap, led);
@@ -3011,6 +3368,60 @@ static mithril_protocol_profile_t rs32_make_expected_profile(int min_queries, in
     p.expected_wl_mode           = (uint32_t)wl_mode;
     p.expected_rs_mode           = (uint32_t)rs_mode;
     return p;
+}
+
+/* Four consecutive coefficient/weight pairs per register. The equality
+ * coefficients stay fixed across Frobenius rounds. */
+typedef struct {
+    __m512i eq_lo, eq_hi, mix_lo, mix_hi, sr_lo, sr_hi;
+} rs32_mix_quad_t;
+
+static inline void rs32_split_quad(const p1_fe_t *src, __m512i *lo, __m512i *hi) {
+    deinterleave_x4(_mm512_loadu_si512(src), _mm512_loadu_si512(src + 2), lo, hi);
+}
+
+static void rs32_mix_dots_and_square(rs32_mix_quad_t quads[16], p1_fe_t *mix, p1_fe_t *sr) {
+    p1_unred_acc_t a, b;
+    p1_acc_zero(&a);
+    p1_acc_zero(&b);
+    for (int i = 0; i < 16; i++) {
+        rs32_mix_quad_t *q = &quads[i];
+        p1_madd_unred_x4(q->eq_lo, q->eq_hi, q->mix_lo, q->mix_hi, &a);
+        p1_madd_unred_x4(q->eq_lo, q->eq_hi, q->sr_lo, q->sr_hi, &b);
+        gf256_sq_soa_x4(q->mix_lo, q->mix_hi, &q->mix_lo, &q->mix_hi);
+        gf256_sq_soa_x4(q->sr_lo, q->sr_hi, &q->sr_lo, &q->sr_hi);
+    }
+    *mix = p1_acc_finish(&a);
+    *sr = p1_acc_finish(&b);
+}
+
+/* Group independent parent compressions within a single authenticated level.
+ * Both inputs keep their canonical left/right positions and wire read order. */
+static int rs32_verify_parent_level(m_r_t *r, const uint32_t *indices,
+    const uint8_t digests[][32], uint32_t count, uint32_t *parents, uint8_t hashes[][32]) {
+    uint8_t pairs[32][32] __attribute__((aligned(64)));
+    uint32_t written = 0, pending = 0;
+    for (uint32_t i = 0; i < count; ) {
+        uint32_t index = indices[i];
+        uint8_t (*pair)[32] = pairs + 2 * pending;
+        memcpy(pair[index & 1u], digests[i], 32);
+        i++;
+        if (i < count && indices[i] == (index ^ 1u)) {
+            memcpy(pair[(index & 1u) ^ 1u], digests[i], 32);
+            i++;
+        } else if (!mr_get(r, pair[(index & 1u) ^ 1u], 32)) {
+            return -1;
+        }
+        parents[written + pending++] = index >> 1;
+        if (pending == 16) {
+            b3_hash_parents_16x(pairs, hashes + written);
+            written += 16;
+            pending = 0;
+        }
+    }
+    for (uint32_t j = 0; j < pending; j++)
+        b3_hash_parent_scalar(pairs[2*j], pairs[2*j+1], hashes[written+j]);
+    return (int)(written + pending);
 }
 
 static int rs32_verify_lossless(
@@ -3128,7 +3539,7 @@ static int rs32_verify_lossless(
         for (int step = 0; step < 128; step++) {
             int k = 127 - step;
             M_k[k] = p1_mul(c_coeff[k], m_dot_fe_base_128(cgl, cgh, g_m_beta_dual));
-            if (step + 1 < 128) m_apply_frob_128(cgl, cgh, &g_m_frob_sq1);
+            if (step + 1 < 128) m_square_128(cgl, cgh);
         }
     }
     p1_fe_t z_open[LOG_OUTER];
@@ -3176,6 +3587,12 @@ static int rs32_verify_lossless(
     }
     free(W);
 
+    rs32_mix_quad_t quads[16];
+    for (int i = 0; i < 16; i++) {
+        rs32_split_quad(eq_oc + 4*i, &quads[i].eq_lo, &quads[i].eq_hi);
+        rs32_split_quad(wm1 + 4*i, &quads[i].mix_lo, &quads[i].mix_hi);
+        rs32_split_quad(wmsr + 4*i, &quads[i].sr_lo, &quads[i].sr_hi);
+    }
     p1_fe_t E_eval[N_POLYS] = { p1_zero(), p1_zero(), p1_zero() };
     for (int step = 0; step < n_frob_steps; step++) {
         p1_fe_t cf = (rs_mode == 0) ? c_frob[step] : M_k[127 - step];
@@ -3186,7 +3603,7 @@ static int rs32_verify_lossless(
             eh_r = p1_mul(eh_r, p1_add(p1_one(), p1_add(zhr_c[j], z_open[11 + j])));
         }
         for (int j = 0; j < 6; j++) C1 = p1_mul(C1, p1_add(p1_one(), p1_add(zc_c[j], z_open[3 + j])));
-        for (int c = 0; c < 64; c++) { Cm1 = p1_add(Cm1, p1_mul(eq_oc[c], wm1[c])); Cmsr = p1_add(Cmsr, p1_mul(eq_oc[c], wmsr[c])); }
+        rs32_mix_dots_and_square(quads, &Cm1, &Cmsr);
         p1_fe_t B1=p1_zero(), B1sq=p1_zero(), B1sr=p1_zero(), B2=p1_zero(), B2sr=p1_zero();
         for (int b = 0; b < 8; b++) {
             B1=p1_add(B1,p1_mul(eq_b[b],b1[b])); B1sq=p1_add(B1sq,p1_mul(eq_b[b],b1sq[b]));
@@ -3250,7 +3667,6 @@ static int rs32_verify_lossless(
             c_b1_r[s]=p1_sq(c_b1_r[s]); c_b1sr_r[s]=p1_sq(c_b1sr_r[s]); c_msr_r[s]=p1_sq(c_msr_r[s]);
         }
         for (int b = 0; b < 8; b++) { b1[b]=p1_sq(b1[b]); b1sq[b]=p1_sq(b1sq[b]); b1sr[b]=p1_sq(b1sr[b]); b2[b]=p1_sq(b2[b]); b2sr[b]=p1_sq(b2sr[b]); }
-        for (int c = 0; c < 64; c++) { wm1[c]=p1_sq(wm1[c]); wmsr[c]=p1_sq(wmsr[c]); }
         for (int j = 0; j < 6; j++) zc_c[j] = p1_sq(zc_c[j]);
         for (int j = 0; j < P1_LOG_HH; j++) { zhz_c[j]=p1_sq(zhz_c[j]); zhr_c[j]=p1_sq(zhr_c[j]); }
     }
@@ -3330,16 +3746,8 @@ static int rs32_verify_lossless(
         memcpy(cur_i, u0, (size_t)nc * sizeof(uint32_t));
         memcpy(cur_d, l0_digs, (size_t)nc * 32u);
         for (int d = 0; d < LOG_RS - 1; d++) {
-            uint32_t nn = 0;
-            for (uint32_t i = 0; i < nc; ) {
-                uint32_t idx = cur_i[i], sib = idx ^ 1u;
-                uint8_t sdig[32];
-                if (i + 1 < nc && cur_i[i + 1] == sib) { memcpy(sdig, cur_d[i + 1], 32); i += 2; }
-                else { if (!mr_get(&r, sdig, 32)) { *err_code = 108; return 0; } i += 1; }
-                if ((idx & 1u) == 0) b3_hash_parent_scalar(cur_d[i - ((i >= 2 && cur_i[i - 1] == sib) ? 2 : 1)], sdig, nxt_d[nn]);
-                else                 b3_hash_parent_scalar(sdig, cur_d[i - 1], nxt_d[nn]);
-                nxt_i[nn++] = idx >> 1;
-            }
+            int nn = rs32_verify_parent_level(&r, cur_i, cur_d, nc, nxt_i, nxt_d);
+            if (nn < 0) { *err_code = 108; return 0; }
             memcpy(cur_i, nxt_i, (size_t)nn * sizeof(uint32_t));
             memcpy(cur_d, nxt_d, (size_t)nn * 32u); nc = nn;
         }
@@ -3385,15 +3793,8 @@ static int rs32_verify_lossless(
         memcpy(cur_i, grp_u, (size_t)nc * sizeof(uint32_t));
         memcpy(cur_d, f_digs, (size_t)nc * 32u);
         for (int d = 0; d < g_fri_tree_depth[fr]; d++) {
-            uint32_t nn = 0;
-            for (uint32_t i = 0; i < nc; ) {
-                uint32_t idx = cur_i[i], sib = idx ^ 1u; uint8_t sdig[32];
-                if (i + 1 < nc && cur_i[i + 1] == sib) { memcpy(sdig, cur_d[i + 1], 32); i += 2; }
-                else { if (!mr_get(&r, sdig, 32)) { *err_code = 110; return 0; } i += 1; }
-                if ((idx & 1u) == 0) b3_hash_parent_scalar(cur_d[i - ((i >= 2 && cur_i[i - 1] == sib) ? 2 : 1)], sdig, nxt_d[nn]);
-                else                 b3_hash_parent_scalar(sdig, cur_d[i - 1], nxt_d[nn]);
-                nxt_i[nn++] = idx >> 1;
-            }
+            int nn = rs32_verify_parent_level(&r, cur_i, cur_d, nc, nxt_i, nxt_d);
+            if (nn < 0) { *err_code = 110; return 0; }
             memcpy(cur_i, nxt_i, (size_t)nn * sizeof(uint32_t));
             memcpy(cur_d, nxt_d, (size_t)nn * 32u); nc = nn;
         }
@@ -3419,9 +3820,9 @@ static int rs32_selftest_high_coset(ccd_pool_t *pool, rs32_mem_t *m) {
     p1_wit_ctx_t wc = { m->inputs, m->X_bytes, m->Y_bytes, { m->polys[0], m->polys[1], m->polys[2] } };
     pool_run(pool, p1_stage1_worker, &wc);
     uint8_t root_mix[32], root_uni[32];
-    rs32_commit_tree0(pool, m, 0, root_mix, NULL, NULL);
+    rs32_commit_tree0(pool, m, 0, 0, root_mix, NULL, NULL);
     /* Grab high-coset point x_hi = (3 * N_K) + 17 (last coset!) from ws after uniform run */
-    rs32_commit_tree0(pool, m, 1, root_uni, NULL, NULL);
+    rs32_commit_tree0(pool, m, 1, 0, root_uni, NULL, NULL);
     if (memcmp(root_mix, root_uni, 32) != 0) { fprintf(stderr, "FATAL mixed != uniform root!\n"); return 0; }
     /* Direct novel-basis evaluation at x_pt = 3*N_K + 17 (which is STILL in ws_lo0/lo1/hi0/hi1 from cid=3!) */
     uint32_t loc_pt = 17u, x_pt = (3u << LOG_K) | loc_pt;
@@ -3587,6 +3988,9 @@ int main(int argc, char **argv) {
     int bi = 0; for (int it = 0; it < ni; it++) if (pt_tot[it] == pt_s[mid]) { bi = it; break; }
     int bv = 0; for (int it = 0; it < ni; it++) if (vt_tot[it] == vt_s[mid]) { bv = it; break; }
 
+#if P1_LOG_HASHES == 18
+    printf("  S1 includes witness generation and packing; S2 starts with packed coefficients.\n");
+#endif
     printf("[RS%d Narrow-768B | N=%6u | %-21s | %-14s | %-13s | pow=%2d | %2dT]\n",
            LOG_RS, N_HASHES, wl_names[wl_mode], rs_name, enc_name, pow_bits, nt);
     printf("  Verify: PASS (err=0) | RootEq(Mix==Uni)+HighCoset: PASS | Tamper: %d/%d\n", rej, n_tamper);

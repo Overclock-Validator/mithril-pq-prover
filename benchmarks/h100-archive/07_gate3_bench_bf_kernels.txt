@@ -1,0 +1,26 @@
+=======================================================================
+Mithril CUDA Milestone 1 Isolated Kernel Benchmark
+Device: NVIDIA H100 80GB HBM3 (SM 9.0, SMs=132, HBM=79.2 GiB)
+Scale: N=262144 (logN=18), timed iters=25 (includes packing/sync!)
+=======================================================================
+[1. Binary-Field Primitives (1M threads)]
+  GF(2^8)  LOP3 bit-plane (32M bytes Sbox+sq+sqrt): p50= 0.039 ms (p95= 0.041 ms)
+  GF(2^16) 8x mul/thread:                           p50= 0.082 ms (p95= 0.083 ms)
+  GF(2^32) 8x bfly/thread:                          p50= 0.308 ms (p95= 0.310 ms)
+  GF(2^128) Karatsuba (9x IMAD.WIDE, 4x/thread):    p50= 0.201 ms (p95= 0.202 ms)
+  GF(2^128) Schoolbook (16x cl32,    4x/thread):    p50= 0.236 ms (p95= 0.238 ms)
+  GF(2^256) Karatsuba (4x/thread):                  p50= 0.802 ms (p95= 0.803 ms)
+
+[2. Stage 4 O2 256x256 Binary Map (N=524288 vectors = 16 MiB)]
+  Hopper sm_90 b1 AND+POPC MMA (incl. pack/sync):   p50= 0.056 ms (p95= 0.057 ms)
+  LOP3 Bit-Plane Column-XOR:                        p50= 0.102 ms (p95= 0.103 ms)
+  Byte-LUT (32x256 table):                          p50= 0.051 ms (p95= 0.052 ms)
+
+[3. Stage 3A Projected-Residual Contractions (N=262144 perms, 335 MB dense at 262K)]
+  DENSE_XY (read X+Y from HBM, fused LOP3):         p50= 0.691 ms (p95= 0.693 ms)
+  REGEN_XY (read 64B inputs, regen 10 Grøstl rds):  p50= 1.378 ms (p95= 1.401 ms)
+
+[4. Stage 2 & 5 Commitment / FRI Kernels (RS21: 2097152 pts, 1048576 leaves of 768 B)]
+  RS32 Uniform GF(2^32) Full Additive NTT (1 poly): p50= 3.427 ms (p95= 3.431 ms)
+  BLAKE3 Standard Single-Chunk Leaf0 (1048576 x 768B):  p50= 3.245 ms (p95= 3.247 ms)
+  8-Way FRI Fold Layer (131072 groups):                p50= 0.241 ms (p95= 0.244 ms)

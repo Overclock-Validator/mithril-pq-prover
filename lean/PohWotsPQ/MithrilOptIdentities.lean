@@ -1,12 +1,6 @@
 import Std.Tactic.BVDecide
 
-/-!
-# MithrilOptIdentities.lean
-
-Machine-checked Lean 4 formal proofs of the algebraic and memory-layout
-optimizations implemented in `mithril_cpu_final_opt.c` and `mithril_rs32_opt.c`.
-Zero `sorry`s; zero custom axioms.
--/
+/-! Algebraic identities and memory lookup models used to reason about the CPU provers. -/
 
 namespace MithrilOptIdentities
 
@@ -242,6 +236,76 @@ theorem gf256_mul_pre_eq (tau a_lo a_hi b_lo b_hi : K) :
 
 end GF256Mul
 
+
+/-! ## 4. Stage 4 O1 Binary Tensor Core `AND + popcount` Parity Equivalence
+
+In `bench_o1_h100.cu` and `mithril_o1_cpu_parity.patch`, Hopper binary Tensor Cores
+(`mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc`) compute an integer
+popcount of bitwise ANDs and take the LSB (`% 2`), replacing conditional XOR over
+witness bits. We prove that for ANY list of `(weight_bit, witness_bit)` pairs,
+`popcount_and % 2` equals iterated XOR of `w && b`.
+-/
+
+def o1AndPopc (pairs : List (Bool × Bool)) : Nat :=
+  pairs.foldl (fun acc p => acc + if (p.1 && p.2) then 1 else 0) 0
+
+def o1CondXor (pairs : List (Bool × Bool)) : Bool :=
+  pairs.foldl (fun acc p => xor acc (p.1 && p.2)) false
+
+theorem o1_and_popc_parity_aux (pairs : List (Bool × Bool)) (accN : Nat) (accB : Bool)
+    (h : (accN % 2 == 1) = accB) :
+    ((pairs.foldl (fun acc p => acc + if (p.1 && p.2) then 1 else 0) accN) % 2 == 1) =
+    pairs.foldl (fun acc p => xor acc (p.1 && p.2)) accB := by
+  induction pairs generalizing accN accB with
+  | nil => exact h
+  | cons p ps ih =>
+    simp only [List.foldl_cons]
+    apply ih
+    cases p1 : p.1 <;> cases p2 : p.2 <;> simp only [Bool.and_false, Bool.and_true, Bool.false_and, Bool.true_and, ite_false, ite_true, Nat.add_zero]
+    · simpa [Bool.xor_false] using h
+    · simpa [Bool.xor_false] using h
+    · simpa [Bool.xor_false] using h
+    · rw [← h]
+      have hmod : accN % 2 = 0 ∨ accN % 2 = 1 := by omega
+      cases hmod with
+      | inl h0 => simp [Nat.add_mod, h0]
+      | inr h1 => simp [Nat.add_mod, h1]
+
+/-- Main Theorem 4: Integer `AND + popcount` mod 2 (Hopper `b1.b1.and.popc` Tensor Core)
+    is bit-for-bit identical to conditional XOR over all rows `k`. -/
+theorem o1_and_popc_parity_eq (pairs : List (Bool × Bool)) :
+    (o1AndPopc pairs % 2 == 1) = o1CondXor pairs := by
+  unfold o1AndPopc o1CondXor
+  exact o1_and_popc_parity_aux pairs 0 false rfl
+
+/-! ## Coordinate form of conjugation
+Given the substitution `Z ↦ Z + 1` with fixed coefficients, the first lemma rewrites
+the resulting expression. The second lemma applies the coordinate map twice.
+Identifying this substitution with 128 squarings in the concrete field is a separate step.
+-/
+
+section Frobenius128
+variable {R : Type} [Char2CommRing R]
+
+/-- Distribute multiplication after substituting Z + 1 for Z. -/
+theorem frobenius128_conjugate_eq (lo hi Z : R) :
+    lo + hi * (Z + c1) = (lo + hi) + hi * Z := by
+  rw [Char2CommRing.left_distrib, mul_one',
+      Char2CommRing.add_comm (hi * Z) hi, ← Char2CommRing.add_assoc]
+
+/-- The coordinate map for the substitution in characteristic two. -/
+def frob128Pair (x : R × R) : R × R := (x.1 + x.2, x.2)
+
+theorem frobenius128_involutive (x : R × R) :
+    frob128Pair (frob128Pair x) = x := by
+  unfold frob128Pair
+  cases x with
+  | mk lo hi =>
+    dsimp only
+    rw [Char2CommRing.add_assoc, Char2CommRing.add_self, add_zero']
+
+end Frobenius128
+
 end MithrilOptIdentities
 
 #print axioms MithrilOptIdentities.gf128_mul_tau_fast_eq
@@ -249,3 +313,6 @@ end MithrilOptIdentities
 #print axioms MithrilOptIdentities.sc_fast_claim_update_eq
 #print axioms MithrilOptIdentities.gf256_mul_pre_eq
 #print axioms MithrilOptIdentities.selective_replay_store_skip
+#print axioms MithrilOptIdentities.o1_and_popc_parity_eq
+#print axioms MithrilOptIdentities.frobenius128_conjugate_eq
+#print axioms MithrilOptIdentities.frobenius128_involutive

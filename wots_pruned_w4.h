@@ -287,7 +287,7 @@ found_c1:
 }
 
 /* Exact inverse: rank(r[0..3^h - 1]) -> (idx, k, u) */
-static pw4_u192_t pw4_rank_rec(
+static inline pw4_u192_t pw4_rank_rec(
     const pw4_dp_t *t, uint32_t h, const uint8_t *r,
     uint32_t *k_out, uint32_t *u_out
 ) {
