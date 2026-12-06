@@ -1,0 +1,40 @@
+=== 2. GATE 1: BIT-EXACT EQUIVALENCE ===
+[DIFF-CHECK vs CPU 9950X] commit_root: BIT-EXACT PASS (32/32 B) (4ee4b988...a354)
+[GPU Stage 1+2 | RS16 N=8192 | DIAG-156Q (32B field, 32B digest — performance control) | Wit=DENSE_XY]
+  Host->CommitRoot: p50= 4.325 ms (p95= 4.332 ms) | H2D=0.023 | S1=1.071 | S2=3.230 ms | VRAM Used=704.8 MiB
+[DIFF-CHECK vs CPU 9950X] commit_root: BIT-EXACT PASS (32/32 B) (4ee4b988...a354)
+[GPU Stage 1+2 | RS16 N=8192 | DIAG-156Q (32B field, 32B digest — performance control) | Wit=DENSE_XY]
+  Host->CommitRoot: p50= 4.064 ms (p95= 4.073 ms) | H2D=0.022 | S1=1.072 | S2=2.968 ms | VRAM Used=704.8 MiB
+=== Mithril End-to-End CUDA Host-Emulated RS32 Interoperability Suite ===
+[PASS] 1. Direct novel-basis NTT FRI fold (256/256 pts) + high-coset GF(2^32)\GF(2^16) RS17/19/21
+[PASS] 2a. BIT-EXACT 8K RS32 stage-by-stage & 247,804/247,804 wire bytes match vs 9950X (DENSE_XY)!
+           Verified exact: commit_root, zc_q0[0..18], zc_qinf[0..18], U_claim[0..9], t_claim[0..2], fri_roots[0..1], a_final[0..127]
+[PASS] 2b. REGEN_XY wire proof == DENSE_XY wire proof (247,804/247,804 bytes identical)!
+[PASS] 2c. Independent pure-scalar verifier ACCEPTED CUDA host-emulated 8K Radix448 proof (err=0)!
+[PASS] 3.  CUDA host-emulated 8K 7-Round proof (251804 B) ACCEPTED by independent scalar verifier & rejected under Radix448 policy!
+[PASS] 4.  All 5/5 real 9950X fixtures (RS16/RS17/RS19/RS21 Radix448 & 7R) ACCEPTED + 40/40 negative rejections!
+
+ALL END-TO-END INTEROPERABILITY & HIGH-COSET CHECKS PASSED!
+=== Mithril Pro 1 Mathematical Contractions Verification Suite ===
+[PASS] 1. Exhaustive 65,536/65,536 (x,y) pairs: Cube LUT == Singleton W == Nibble LUT == Exact!
+          CPU producer (13.1M evals): Native=18.93 ms | 256B Cube LUT=12.37 ms | 16KiB Nibble LUT=1.08 ms
+[PASS] 2. PTX m16n8k256 lane-output + redux.sync.xor model EXACT & UINT8 96-term safe / 128-term overflow confirmed!
+
+=== 8K RS32 Bit-Exact Differential & CPU Timing Matrix (MITHRIL-RS32-V1) ===
+Configuration                                  |  R0-R5ms |  R6-12ms |  Stg4 ms |  Totalms | Wire & Verify
+-----------------------------------------------+----------+----------+----------+----------+---------------------
+0. Baseline Choice III (Control, Radix448)     |   6620.2 |    136.0 |   1926.3 |   9829.9 | BIT-EXACT (247804 B, err=0)
+   -> R6-R12 counts: var_muls=163200, pub_muls=163200
+A. Isolated Direct-W (no R6 P6)                |   6116.7 |     87.5 |   1830.0 |   9080.0 | BIT-EXACT (247804 B, err=0)
+   -> R6-R12 counts: var_muls=81280, pub_muls=81280
+B. Isolated Fused Stage 4 O1/O2 (Radix448)     |   5617.4 |    132.6 |   1923.9 |   8770.2 | BIT-EXACT (247804 B, err=0)
+C1. 3-Axis Panel WITHOUT W (d=3)               |   4677.6 |    144.5 |   1964.3 |   7857.4 | BIT-EXACT (247804 B, err=0)
+C2. 3-Axis Panel WITH Direct-W (d=3)           |   5454.7 |     87.6 |   1750.7 |   8440.1 | BIT-EXACT (247804 B, err=0)
+C3. 4-Axis Panel WITH Direct-W (d=4)           |   6011.3 |     89.6 |   1772.0 |   8916.3 | BIT-EXACT (247804 B, err=0)
+D. Native GF(2^256) Gram R6-R12 + Direct-W     |   6152.3 |    386.9 |   1755.2 |   9353.8 | BIT-EXACT (247804 B, err=0)
+E1. Combined All-In (d=4+DirW+Gram+FusedS4)    |   6672.3 |    421.8 |   2015.0 |  10177.8 | BIT-EXACT (247804 B, err=0)
+E2. Combined All-In (7-Round, REGEN_XY)        |   6179.3 |    390.4 |   1931.9 |   9578.0 | VERIFIED  (251804 B, err=0)
+
+[PASS] 3. ALL 9/9 Pro 1 RS32 configurations BIT-EXACT & ACCEPTED by independent scalar verifier!
+--- Host CPU has AVX-512: running CPU mithril_rs32 verifier ---
+--- Host CPU has AVX-512: running CPU mithril_rs32 verifier (-DMITHRIL_FIELD_BITS=256) ---

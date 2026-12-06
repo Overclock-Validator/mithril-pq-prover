@@ -4,7 +4,7 @@
  *      across 1,000 random 64-byte inputs (all 10 X, 10 Y, and M_out bytes).
  *   2. 2-Pass Fused 6-Level Shared-Memory Stage 2 RS32 NTT + Fused 768 B
  *      BLAKE3 Leaf Hashing + 4-Level Merkle Reduction vs real 9950X 8K fixture
- *      experiments/proofs/mithril_rs16_8k_diff.bin (32/32 B commit_root match!).
+ *      rs32_fixtures/mithril_rs16_8k_diff.bin (32/32 B commit_root match!).
  * ============================================================================ */
 
 #include <stdio.h>
@@ -34,7 +34,7 @@ int main(void) {
     printf("[PASS] 1. 8-lane column-parallel Grøstl-P512 (warp8) == scalar reference (1,000/1,000 inputs, X+Y+M)\n");
 
     /* 2. Fused 6-level shared-mem RS32 NTT + fused 768B leaf hash + 4-level Merkle vs 9950X 8K commit_root */
-    FILE *fp = fopen("experiments/proofs/mithril_rs16_8k_diff.bin", "rb");
+    FILE *fp = fopen("rs32_fixtures/mithril_rs16_8k_diff.bin", "rb");
     assert(fp != NULL);
     fseek(fp, 0, SEEK_END); long fsz = ftell(fp); fseek(fp, 0, SEEK_SET);
     uint32_t meta[8], hdr[13];

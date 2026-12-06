@@ -176,7 +176,7 @@ static void test_ptx_gram_lane_model_and_u8_carry_boundary(void) {
 /* 3. Complete 8K RS32 Differential & CPU Timing Matrix across all Pro 1 contractions */
 static void test_rs32_pro1_matrix(void) {
     size_t diff_len = 0;
-    uint8_t *diff = load_file_bytes("experiments/proofs/mithril_rs16_8k_diff.bin", &diff_len);
+    uint8_t *diff = load_file_bytes("rs32_fixtures/mithril_rs16_8k_diff.bin", &diff_len);
     assert(diff != NULL);
     size_t pos = 0;
     uint32_t meta[8]; memcpy(meta, diff + pos, sizeof(meta)); pos += sizeof(meta);
