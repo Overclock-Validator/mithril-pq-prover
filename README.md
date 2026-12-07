@@ -35,6 +35,8 @@ gcc -O3 -Wall -Wextra -Werror -I. experiments/mithril_sig_pipeline.c -o pipeline
 
 Use `--export-dir=DIR` with an existing directory to save the padded witness. The driver reports signature and witness bytes. [Ryzen timings and reproduction](benchmarks/pruned-w4/README.md)
 
+The [single-byte QUASI QOTS experiment](experiments/quasi-byte-qots/README.md) compares two-, three- and four-chain SHA-256 signatures. It includes native signing and verification timings on an Apple M4 Pro, raw samples and exhaustive byte-level tests.
+
 ## Reproduced checks
 
 - On a Ryzen 7 9700X, the two 8K outputs and the fixture shared SHA-256 `3f5b0b03d3fa2b35fbeaba549605bb4dbbc68ca6e72214252005fcbf12e29874` (247,804 bytes). Each prover passed seven tamper checks. The reference verifier accepted the optimized proof and all five standard fixtures (8K, 16K, 64K, and 262K Radix448, plus 262K seven-round).
