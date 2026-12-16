@@ -1,6 +1,84 @@
-# Mithril PQ prover
+# Mithril PQ Prover
 
 Research code for proving batches of Grøstl-P512 computations and exploring hash-based transaction authentication. The snapshot contains reference and optimized CPU provers, serialized RS32 proofs, wallet experiments, GPU kernels, and Lean models.
+
+## How a relayer could use a batch proof
+
+[**SIR-WOTS**](https://github.com/Overclock-Validator/SIR-WOTS#direct-payments-and-relayer-aggregation) lets a wallet authorize a payment with a SHA-256 signature. The Solana research program checks each authorization directly. This repository explores a separate question. Can an RPC provider, relayer or block builder prove many signature checks together while users keep signing on their own devices?
+
+```text
+Direct verification
+Wallet → signed payment → wallet program checks the signature and updates state
+
+Proposed aggregation
+Wallets → signed payments → relayer builds a proof → verifier checks the proof
+                                                    against the ordered payments
+```
+
+A batch proof could reduce the signature data that validators receive. They would still need the transactions and enough public information to check which payments the proof covers. The first integration milestone is to bind the ordered messages, signing keys and state transitions to the proof so that a verifier rejects a substituted or reordered payment. A direct fallback would require both paths to enforce the same authorization and replay rules.
+
+The CPU provers here operate on Grøstl-P512 computations. The archived CUDA signature experiment uses Grøstl A3 Direct. Neither establishes verification of a batch of SHA-256 SIR-WOTS payments.
+
+### How a transaction could reference a proof
+
+Two designs are under consideration. Both require new verification logic.
+
+- **Block-level proof.** A leader includes the proof once. Each transaction identifies a scheme, proof and batch index. A one-byte scheme and two 16-bit indices occupy five bytes before framing. Validators reconstruct the ordered statement from the messages, keys, leaf indices and expected roots. They check the proof once and reject duplicate indices or reused signing leaves. Execution still has to enforce the wallet’s replay rules.
+- **Program-level anchor.** A verifier checks a proof and records an authenticated batch root in a short-lived account. The wallet checks the account owner, expiry and membership of the exact payment before consuming its authorization. A root alone requires a membership witness or another authenticated lookup. Proof transport, verification cost and account limits remain open.
+
+## Performance by workload
+
+### H100 signature proving
+
+The Phase 3H benchmark report covers an NVIDIA H100 80 GB SXM with CUDA 12.8. The A3 inputs are 1,811-byte Grøstl signatures. Serial p50 measures a batch through proof serialization. The pipeline interval measures time per completed batch across 20 batches. CPU verification is timed separately.
+
+| Workload | Signatures | Proof (KB) | Serial p50 | Pipelined interval | Signatures/s, serial / pipelined | CPU verification |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| A3 Direct, RS19 | 339 | 331.4 | 29.03 ms | 26.53 ms | 11,680 / 12,780 | 10.91 ms, 16 threads |
+| A3 Direct, RS21 | 1,358 | 393.9 | 86.49 ms | 78.97 ms | 15,700 / 17,200 | 8.78 ms, 8 threads optimized |
+| A3 Mode B, RS21 | 1,358 | 390.9 | 88.78 ms | 80.05 ms | 15,300 / 16,960 | 40.54 ms, 16 threads |
+| Pruned-W4, RS21 | 3,012 | 394.4 | 70.04 ms | — | 43,000 / — | 4.67 ms, fast verifier |
+
+Pruned-W4 groups three signers per transaction, giving 1,004 transactions in the measured batch. The raw RS21 core took 68.53 ms for 262,144 independent permutations. That workload excludes signature processing. These are reported Phase 3H results. The [archived CUDA summary](https://github.com/Overclock-Validator/SIR-WOTS/blob/main/SIRWOTS_CONTEXT_AND_README.md#2-headline-verified-numbers) records a separate run. Raw Phase 3H timing logs are unavailable here.
+
+### Signature bandwidth
+
+At 1,358 signatures, A3 Direct carries 2,459,338 raw signature bytes. The reported RS21 proof is about 394 KB. The table estimates the cost of repeating that proof size with a padded final batch, using 393,900 bytes per proof. It excludes transaction messages, public inputs, references and framing.
+
+| Signatures | Raw A3 (MB) | RS21 proofs | Estimated proof data (MB) |
+| ---: | ---: | ---: | ---: |
+| 10,000 | 18.11 | 8 | 3.15 |
+| 100,000 | 181.10 | 74 | 29.15 |
+| 1,000,000 | 1811.00 | 737 | 290.30 |
+
+A recursive proof could combine batches. Its size and proving time at these scales remain unmeasured.
+
+### CPU proving
+
+The separate Ryzen 9 9950X benchmark series reports the following independent permutation timings. The first row runs two local proofs concurrently. The remaining rows each measure one global proof.
+
+| Permutations | Prover p50 | Permutations/s | One-core verification per proof |
+| --- | ---: | ---: | ---: |
+| 2 × 8,192 | 10.61 ms wall | 1.544M | 2.21 ms |
+| 16,384 | 13.46 ms | 1.217M | 2.38 ms |
+| 65,536 | 58.00 ms | 1.130M | 3.84 ms |
+| 262,144 | 266.18 ms | 984.8K | 9.51 ms |
+
+The following results use different prover configurations. The 9700X rows include a reproducible benchmark harness.
+
+| Hardware | Work per proof | Proving time | Verification time |
+| --- | --- | ---: | ---: |
+| Ryzen 7 9700X | 262,144 independent permutations, RS32 | 340.01 ms | 3.235 ms |
+| Ryzen 7 9700X | 262,144 independent permutations, wide leaf | 270.53 ms | 11.589 ms |
+| Ryzen 9 9950X | 262,144 independent permutations, wide leaf, historical | 194.51 ms | 10.61 ms |
+
+The [9700X report](benchmarks/ryzen-9700x/README.md) gives means over 100 optimized proofs per row. The [9950X results](MITHRIL_STATUS_AND_DIRECTIONS.md) come from a different checkpoint. Independent permutations omit signature wiring, so dividing those rates by a hash count would give an estimate only.
+
+The [CUDA implementation](https://github.com/Overclock-Validator/SIR-WOTS/tree/main/cuda) is archived separately.
+
+**Apple Silicon** measurements cover a different system. The [M4 Pro shielded pool test](https://github.com/Overclock-Validator/SIR-WOTS#stark-proving-benchmarks) took a median 155.17 ms to prove one spend and 2,381.69 ms for 16 spends. A comparable Mac measurement of this binary-field prover remains open.
+
+For direct verification, the [SIR-WOTS v1 native verifier](https://github.com/Overclock-Validator/SIR-WOTS#ryzen-7-9700x-benchmark) processed 251,785 individual authorizations/s on one Ryzen 7 9700X core and 299,189/s in batches of 128. Those rates measure CPU signature checks without proof generation.
 
 ## Reproduce the 8K proof
 
