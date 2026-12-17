@@ -1,0 +1,169 @@
+=== SPILL AUDIT ===
+--- 01_ptxas_mithril_gpu_prover.log ---
+ptxas info    : Function properties for _Z21k_merkle_reduce_levelPKhPhj
+--
+ptxas info    : Function properties for _Z26k_stage2_hash_coset_leavesPKhS0_S0_S0_S0_S0_S0_S0_S0_S0_S0_S0_Phj
+--
+ptxas info    : Function properties for _Z23k_stage2_rs32_ntt_levelPhS_S_S_PKjjjjt
+--
+ptxas info    : Function properties for _Z19k_stage2_pack_blimbPKhS0_PhS1_S1_S1_j
+--
+ptxas info    : Function properties for _Z19k_stage1_grostl_mmoPKhPmS1_S1_PhS2_j
+--
+ptxas info    : Function properties for _Z20k_merkle_reduce_4lvlPKhPhj
+--
+ptxas info    : Function properties for _Z23k_stage5_f0_ntt6_sharedP7bf256_tPK7bf128_tjjj
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z27k_stage2_ntt6_strided_fusedPKhS0_S0_S0_PhS1_S1_S1_PKjjjjt
+--
+ptxas info    : Function properties for _Z24k_stage5_fri_fold3_hash8PK7bf256_tPK7bf128_tS4_S4_S_S_S_S2_PhPS_j
+--
+ptxas info    : Function properties for _Z18bf256_mul_noinline7bf256_tS_7bf128_t
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z21k_stage3a_proj_lowregPKhS0_PK7bf256_tPS1_S4_j
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z24k_stage4_sumcheck_lowregPK7bf256_tS1_PS_S2_S2_S2_S_7bf128_tji
+--
+ptxas info    : Function properties for _Z18bf256_mul_noinline7bf256_tS_7bf128_t
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z27k_stage2_ntt6_hash768_fusedPKhS0_S0_S0_S0_S0_S0_S0_S0_S0_S0_S0_PKjjjtPh
+--
+ptxas info    : Function properties for _Z25k_stage1_grostl_mmo_warp8PKhPhS1_S1_j
+--
+ptxas info    : Function properties for _Z18k_stage5_pow_grindPKhjmPjPm
+--
+ptxas info    : Function properties for _Z24k_stage5_fri_hash_leavesPK7bf256_tPhij
+--
+ptxas info    : Function properties for _Z23k_stage5_fri_fold_roundPK7bf256_tPS_PK7bf128_tS_S3_j
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z21k_stage5_f0_ntt_levelP7bf256_tPK7bf128_tjjj
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z23k_stage4_sumcheck_roundPK7bf256_tS1_PS_S2_S2_S2_S_7bf128_tji
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z23k_stage3a_proj_residualPKhS0_S0_PK7bf256_tPS1_S4_7bf128_tj
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--- 02_ptxas_h100_e2e_bench.log ---
+ptxas info    : Function properties for _Z17k_s2_ntt_lvl_ctrlPhS_S_S_PKjjjjt
+--
+ptxas info    : Function properties for _Z16k_s1_thread_ctrlPKhPhS1_S1_j
+--
+ptxas info    : Function properties for _Z21k_r6_r12_native_bf256PK7bf256_tS1_S1_PS_7bf128_tjj
+--
+ptxas info    : Function properties for _Z18bf256_mul_noinline7bf256_tS_7bf128_t
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z26k_pro1_stage4_o2_fused_regPKhPK7bf128_tPK7bf256_tS6_S4_S1_PS4_S7_j
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z24k_pro1_stage4_o1_momentsPKmPK7bf256_tPS1_S4_j
+--
+ptxas info    : Function properties for _Z19k_pro1_gram16_u8mmaPKjS0_Pjj
+--
+ptxas info    : Function properties for _Z18k_pro1_gram16_bmmaPKjS0_Pjj
+--
+ptxas info    : Function properties for _Z25k_pro1_cube_panel_d4_bmmaPKjS0_S0_Pjjj
+--
+ptxas info    : Function properties for _Z20k_merkle_reduce_4lvlPKhPhj
+--
+ptxas info    : Function properties for _Z23k_stage5_f0_ntt6_sharedP7bf256_tPK7bf128_tjjj
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z27k_stage2_ntt6_strided_fusedPKhS0_S0_S0_PhS1_S1_S1_PKjjjjt
+--
+ptxas info    : Function properties for _Z24k_stage5_fri_fold3_hash8PK7bf256_tPK7bf128_tS4_S4_S_S_S_S2_PhPS_j
+--
+ptxas info    : Function properties for _Z18bf256_mul_noinline7bf256_tS_7bf128_t
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z21k_stage3a_proj_lowregPKhS0_PK7bf256_tPS1_S4_j
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z24k_stage4_sumcheck_lowregPK7bf256_tS1_PS_S2_S2_S2_S_7bf128_tji
+--
+ptxas info    : Function properties for _Z18bf256_mul_noinline7bf256_tS_7bf128_t
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z27k_stage2_ntt6_hash768_fusedPKhS0_S0_S0_S0_S0_S0_S0_S0_S0_S0_S0_PKjjjtPh
+--
+ptxas info    : Function properties for _Z25k_stage1_grostl_mmo_warp8PKhPhS1_S1_j
+--
+ptxas info    : Function properties for _Z18k_stage5_pow_grindPKhjmPjPm
+--
+ptxas info    : Function properties for _Z24k_stage5_fri_hash_leavesPK7bf256_tPhij
+--
+ptxas info    : Function properties for _Z23k_stage5_fri_fold_roundPK7bf256_tPS_PK7bf128_tS_S3_j
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z21k_stage5_f0_ntt_levelP7bf256_tPK7bf128_tjjj
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z23k_stage4_sumcheck_roundPK7bf256_tS1_PS_S2_S2_S2_S_7bf128_tji
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z23k_stage3a_proj_residualPKhS0_S0_PK7bf256_tPS1_S4_7bf128_tj
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--- 03_ptxas_bench_bf_kernels.log ---
+ptxas info    : Function properties for _Z25k_fri8_fold_unrolled_ctrlPK7bf256_tPS_PK7bf128_tS_S_S_S3_j
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z17k_fri8_fold_layerPK7bf256_tPS_PK7bf128_tS_S_S_S3_j
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z20k_b3_hash_leaves_768PKhPhj
+--
+ptxas info    : Function properties for _Z16k_rs32_ntt_stagePjPKjjjt
+--
+ptxas info    : Function properties for _Z18k_stage3a_regen_xyPKhPK7bf256_tPS1_7bf128_tj
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z18k_stage3a_dense_xyPKhS0_PK7bf256_tPS1_7bf128_tj
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z13k_o2_byte_lutPKjPKhPjj
+--
+ptxas info    : Function properties for _Z9k_o2_lop3PKjS0_Pjj
+--
+ptxas info    : Function properties for _Z14k_o2_sm90_bmmaPKjS0_Pjj
+--
+ptxas info    : Function properties for _Z24k_gf256_mul_inlined_ctrlPK7bf256_tS1_PS_7bf128_tj
+    232 bytes stack frame, 320 bytes spill stores, 324 bytes spill loads
+--
+ptxas info    : Function properties for _Z11k_gf256_mulPK7bf256_tS1_PS_7bf128_tj
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z18k_gf128_schoolbookPK7bf128_tS1_PS_j
+--
+ptxas info    : Function properties for _Z17k_gf128_karatsubaPK7bf128_tS1_PS_j
+--
+ptxas info    : Function properties for _Z19bf128_mul_karatsuba7bf128_tS_
+--
+ptxas info    : Function properties for _Z17k_gf32_bfly_benchPjS_PKjtj
+--
+ptxas info    : Function properties for _Z10k_gf16_mulPKtS0_Ptj
+--
+ptxas info    : Function properties for _Z17k_gf8_lop3_planesPK12bf8_planes_tPS_j

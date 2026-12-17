@@ -1,0 +1,319 @@
+--- a/experiments/mithril_rs32_opt.c
++++ b/experiments/mithril_rs32_opt.c
+@@ -653,11 +653,89 @@
+     (void)scr;
+     rs32_upper_ctx_t *ctx = (rs32_upper_ctx_t *)vctx;
+     uint32_t x_coset = ctx->cid << LOG_K;
+-    /* Process columns in pairs (2 contiguous s indices = 64 B = 1 __m512i -> 100% AVX-512!) */
+     uint32_t n_pairs = RS32_SLAB_PTS >> 1; /* 1,024 pairs */
+     uint32_t per = n_pairs / (uint32_t)nt;
+     uint32_t p0 = (uint32_t)tid * per, p1 = (tid == nt - 1) ? n_pairs : p0 + per;
+-    /* L1/L2-hot column scratch: RS32_N_SLABS <= 256 -> 4 * 256 * 64 B = 64 KiB! */
++
++    /* Check if all upper stages use F16 twiddles (always true when !use_uniform and RS32_SLAB_B >= RS32_D_EXT) */
++    int all_f16 = !ctx->use_uniform;
++    if (all_f16) {
++        for (int i = LOG_K - 1; i >= RS32_SLAB_B && all_f16; i--) {
++            uint32_t stride = 1u << (i - RS32_SLAB_B + 1);
++            for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride) {
++                uint32_t x_blk = x_coset | (blk << RS32_SLAB_B);
++                if (!g_tw_stage[i][x_blk >> (i + 1)].is_small) { all_f16 = 0; break; }
++            }
++        }
++    }
++
++    /* Precompute subtree hit mask per stage for Stage 5 selective replay butterfly pruning */
++    uint8_t blk_hit[LOG_K][RS32_N_SLABS];
++    if (ctx->slab_hit) {
++        for (int i = LOG_K - 1; i >= RS32_SLAB_B; i--) {
++            uint32_t stride = 1u << (i - RS32_SLAB_B + 1);
++            for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride) {
++                uint8_t any = 0;
++                for (uint32_t t = blk; t < blk + stride; t++) any |= ctx->slab_hit[t];
++                blk_hit[i][blk] = any;
++            }
++        }
++    }
++
++    if (all_f16) {
++        /* F16-decoupled path: lo and hi halves of GF(2^32) are 100% independent!
++         * Working set is 2 x RS32_N_SLABS x 64B = 32 KiB at 262K -> fits 100% inside Zen 5 48 KiB L1d! */
++        __m512i a0[RS32_N_SLABS] __attribute__((aligned(64)));
++        __m512i a1[RS32_N_SLABS] __attribute__((aligned(64)));
++        for (int poly = 0; poly < N_POLYS; poly++) {
++            const __m256i *s_arr0[2] = { ctx->src_lo0[poly], ctx->src_hi0[poly] };
++            const __m256i *s_arr1[2] = { ctx->src_lo1[poly], ctx->src_hi1[poly] };
++            __m256i       *w_arr0[2] = { ctx->ws_lo0[poly],  ctx->ws_hi0[poly]  };
++            __m256i       *w_arr1[2] = { ctx->ws_lo1[poly],  ctx->ws_hi1[poly]  };
++            for (int half_idx = 0; half_idx < 2; half_idx++) {
++                const __m256i *src0 = s_arr0[half_idx], *src1 = s_arr1[half_idx];
++                __m256i       *dst0 = w_arr0[half_idx], *dst1 = w_arr1[half_idx];
++                for (uint32_t pair = p0; pair < p1; pair++) {
++                    uint32_t s = pair << 1;
++                    for (uint32_t t = 0; t < RS32_N_SLABS; t++) {
++                        size_t idx = (size_t)t * RS32_SLAB_STRIDE + (size_t)s;
++                        a0[t] = _mm512_loadu_si512(&src0[idx]);
++                        a1[t] = _mm512_loadu_si512(&src1[idx]);
++                    }
++                    for (int i = LOG_K - 1; i >= RS32_SLAB_B; i--) {
++                        uint32_t half = 1u << (i - RS32_SLAB_B), stride = half << 1;
++                        for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride) {
++                            if (ctx->slab_hit && !blk_hit[i][blk]) continue;
++                            uint32_t x_blk = x_coset | (blk << RS32_SLAB_B);
++                            const rs32_tw_t *tw = &g_tw_stage[i][x_blk >> (i + 1)];
++                            __m512i w0 = _mm512_set1_epi8((char)tw->tc.w0);
++                            __m512i wc = _mm512_set1_epi8((char)tw->tc.w1c);
++                            __m512i w1 = _mm512_set1_epi8((char)tw->tc.w1);
++                            __m512i ws = _mm512_set1_epi8((char)tw->tc.wsum);
++                            for (uint32_t j = 0; j < half; j++)
++                                gfni_bfly_64x(&a0[blk+j], &a1[blk+j], &a0[blk+j+half], &a1[blk+j+half], w0, wc, w1, ws);
++                        }
++                    }
++                    if (!ctx->slab_hit) {
++                        for (uint32_t t = 0; t < RS32_N_SLABS; t++) {
++                            size_t idx = (size_t)t * RS32_SLAB_STRIDE + (size_t)s;
++                            _mm512_storeu_si512(&dst0[idx], a0[t]);
++                            _mm512_storeu_si512(&dst1[idx], a1[t]);
++                        }
++                    } else {
++                        for (uint32_t t = 0; t < RS32_N_SLABS; t++) {
++                            if (!ctx->slab_hit[t]) continue;
++                            size_t idx = (size_t)t * RS32_SLAB_STRIDE + (size_t)s;
++                            _mm512_storeu_si512(&dst0[idx], a0[t]);
++                            _mm512_storeu_si512(&dst1[idx], a1[t]);
++                        }
++                    }
++                }
++            }
++        }
++        return;
++    }
++
+     __m512i c0[RS32_N_SLABS] __attribute__((aligned(64)));
+     __m512i c1[RS32_N_SLABS] __attribute__((aligned(64)));
+     __m512i c2[RS32_N_SLABS] __attribute__((aligned(64)));
+@@ -678,6 +756,7 @@
+             for (int i = LOG_K - 1; i >= RS32_SLAB_B; i--) {
+                 uint32_t half = 1u << (i - RS32_SLAB_B), stride = half << 1;
+                 for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride) {
++                    if (ctx->slab_hit && !blk_hit[i][blk]) continue;
+                     uint32_t x_blk = x_coset | (blk << RS32_SLAB_B);
+                     const rs32_tw_t *tw = &g_tw_stage[i][x_blk >> (i + 1)];
+                     if (!ctx->use_uniform && tw->is_small) {
+@@ -844,6 +923,126 @@
+     }
+ }
+
++
++
++/* Fused 4-Coset Single-Read Selective Replay (Pass 5):
++ * Reads src_lo0..src_hi1 from DRAM ONCE across all 4 cosets (4x DRAM read reduction at 262K!)
++ * and packs all <= RS32_N_SLABS hit (cid, slab) slots directly into existing ws_lo0..ws_hi1. */
++typedef struct {
++    const __m256i *src_lo0[N_POLYS], *src_lo1[N_POLYS], *src_hi0[N_POLYS], *src_hi1[N_POLYS];
++    __m256i       *ws_lo0[N_POLYS],  *ws_lo1[N_POLYS],  *ws_hi0[N_POLYS],  *ws_hi1[N_POLYS];
++    uint16_t       slot_map[RS32_N_COSETS][RS32_N_SLABS];
++    uint8_t        coset_any[RS32_N_COSETS];
++    uint32_t       total_hits;
++    uint32_t       slot_cid[RS32_N_SLABS];
++    uint32_t       slot_slab[RS32_N_SLABS];
++    const uint32_t *u0_idx;
++    uint32_t       nu0;
++    uint8_t      (*out_leaves)[768];
++} rs32_replay4_ctx_t;
++
++static void rs32_upper_replay4_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
++    (void)scr;
++    rs32_replay4_ctx_t *ctx = (rs32_replay4_ctx_t *)vctx;
++    uint32_t n_pairs = RS32_SLAB_PTS >> 1;
++    uint32_t per = n_pairs / (uint32_t)nt;
++    uint32_t p0 = (uint32_t)tid * per, p1 = (tid == nt - 1) ? n_pairs : p0 + per;
++
++    uint8_t blk_hit[RS32_N_COSETS][LOG_K][RS32_N_SLABS];
++    for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
++        if (!ctx->coset_any[cid]) continue;
++        for (int i = LOG_K - 1; i >= RS32_SLAB_B; i--) {
++            uint32_t stride = 1u << (i - RS32_SLAB_B + 1);
++            for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride) {
++                uint8_t any = 0;
++                for (uint32_t t = blk; t < blk + stride; t++)
++                    if (ctx->slot_map[cid][t] != 0xFFFFu) { any = 1; break; }
++                blk_hit[cid][i][blk] = any;
++            }
++        }
++    }
++
++    __m512i s0[RS32_N_SLABS] __attribute__((aligned(64)));
++    __m512i s1[RS32_N_SLABS] __attribute__((aligned(64)));
++    __m512i a0[RS32_N_SLABS] __attribute__((aligned(64)));
++    __m512i a1[RS32_N_SLABS] __attribute__((aligned(64)));
++
++    for (int poly = 0; poly < N_POLYS; poly++) {
++        const __m256i *s_arr0[2] = { ctx->src_lo0[poly], ctx->src_hi0[poly] };
++        const __m256i *s_arr1[2] = { ctx->src_lo1[poly], ctx->src_hi1[poly] };
++        __m256i       *w_arr0[2] = { ctx->ws_lo0[poly],  ctx->ws_hi0[poly]  };
++        __m256i       *w_arr1[2] = { ctx->ws_lo1[poly],  ctx->ws_hi1[poly]  };
++        for (int half_idx = 0; half_idx < 2; half_idx++) {
++            const __m256i *src0 = s_arr0[half_idx], *src1 = s_arr1[half_idx];
++            __m256i       *dst0 = w_arr0[half_idx], *dst1 = w_arr1[half_idx];
++            for (uint32_t pair = p0; pair < p1; pair++) {
++                uint32_t s = pair << 1;
++                for (uint32_t t = 0; t < RS32_N_SLABS; t++) {
++                    size_t idx = (size_t)t * RS32_SLAB_STRIDE + (size_t)s;
++                    s0[t] = _mm512_loadu_si512(&src0[idx]);
++                    s1[t] = _mm512_loadu_si512(&src1[idx]);
++                }
++                for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
++                    if (!ctx->coset_any[cid]) continue;
++                    uint32_t x_coset = cid << LOG_K;
++                    memcpy(a0, s0, sizeof(a0));
++                    memcpy(a1, s1, sizeof(a1));
++                    for (int i = LOG_K - 1; i >= RS32_SLAB_B; i--) {
++                        uint32_t half = 1u << (i - RS32_SLAB_B), stride = half << 1;
++                        for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride) {
++                            if (!blk_hit[cid][i][blk]) continue;
++                            uint32_t x_blk = x_coset | (blk << RS32_SLAB_B);
++                            const rs32_tw_t *tw = &g_tw_stage[i][x_blk >> (i + 1)];
++                            __m512i w0 = _mm512_set1_epi8((char)tw->tc.w0);
++                            __m512i wc = _mm512_set1_epi8((char)tw->tc.w1c);
++                            __m512i w1 = _mm512_set1_epi8((char)tw->tc.w1);
++                            __m512i ws = _mm512_set1_epi8((char)tw->tc.wsum);
++                            for (uint32_t j = 0; j < half; j++)
++                                gfni_bfly_64x(&a0[blk+j], &a1[blk+j], &a0[blk+j+half], &a1[blk+j+half], w0, wc, w1, ws);
++                        }
++                    }
++                    for (uint32_t t = 0; t < RS32_N_SLABS; t++) {
++                        uint16_t slot = ctx->slot_map[cid][t];
++                        if (slot == 0xFFFFu) continue;
++                        size_t didx = (size_t)slot * RS32_SLAB_STRIDE + (size_t)s;
++                        _mm512_storeu_si512(&dst0[didx], a0[t]);
++                        _mm512_storeu_si512(&dst1[didx], a1[t]);
++                    }
++                }
++            }
++        }
++    }
++}
++
++static void rs32_lower_replay4_worker(int tid, int nt, void *vctx, thread_scratch_t *scr) {
++    (void)scr;
++    rs32_replay4_ctx_t *ctx = (rs32_replay4_ctx_t *)vctx;
++    for (uint32_t slot = (uint32_t)tid; slot < ctx->total_hits; slot += (uint32_t)nt) {
++        uint32_t cid = ctx->slot_cid[slot], slab = ctx->slot_slab[slot];
++        size_t off = (size_t)slot * RS32_SLAB_STRIDE;
++        uint32_t x_slab = (cid << LOG_K) | (slab << RS32_SLAB_B);
++        for (int p = 0; p < N_POLYS; p++)
++            rs32_run_lower_slab(ctx->ws_lo0[p]+off, ctx->ws_lo1[p]+off, ctx->ws_hi0[p]+off, ctx->ws_hi1[p]+off, x_slab, 0);
++        uint32_t leaf_base = x_slab >> 1;
++        uint32_t leaf_end  = leaf_base + (RS32_SLAB_PTS >> 1);
++        for (uint32_t q = 0; q < ctx->nu0; q++) {
++            uint32_t idx = ctx->u0_idx[q];
++            if (idx < leaf_base || idx >= leaf_end) continue;
++            uint32_t loc = idx - leaf_base;
++            uint8_t *dst = ctx->out_leaves[q];
++            for (int p = 0; p < N_POLYS; p++) {
++                const __m256i *pl0 = ctx->ws_lo0[p]+off, *pl1 = ctx->ws_lo1[p]+off;
++                const __m256i *ph0 = ctx->ws_hi0[p]+off, *ph1 = ctx->ws_hi1[p]+off;
++                for (int s = 0; s < 2; s++) {
++                    uint32_t pt = 2u * loc + (uint32_t)s;
++                    memcpy(dst + 0,  &pl0[pt], 32); memcpy(dst + 32, &pl1[pt], 32);
++                    memcpy(dst + 64, &ph0[pt], 32); memcpy(dst + 96, &ph1[pt], 32);
++                    dst += 128;
++                }
++            }
++        }
++    }
++}
+
+ /* ==================== FAST ZEN 5 GF128/GF256 SIMD KERNELS ==================== */
+ /* Algebraic identity (for GF(2^128) mod x^128 + x^7 + x^2 + x + 1, tau = x^121):
+@@ -2953,27 +3152,68 @@
+     pf->nu0 = m_dedup_sort(pf->raw_q, n_queries, pf->u0_idx);
+     double t5_fri = now_sec();
+
+-    /* Selective Slab Replay: regenerate ONLY coset slabs containing queried leaf0s! */
+-    for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
+-        uint8_t hit[RS32_N_SLABS]; memset(hit, 0, sizeof(hit));
+-        uint32_t c_lo = (cid << LOG_K) >> 1, c_hi = c_lo + (N_K >> 1);
+-        int any = 0;
+-        for (uint32_t q = 0; q < pf->nu0; q++) {
+-            uint32_t idx = pf->u0_idx[q];
+-            if (idx >= c_lo && idx < c_hi) { hit[(idx - c_lo) >> (RS32_SLAB_B - 1)] = 1; any = 1; }
+-        }
+-        if (!any) continue;
+-        rs32_upper_ctx_t up = { use_uniform, cid,
+-            { m->src_lo0[0], m->src_lo0[1], m->src_lo0[2] }, { m->src_lo1[0], m->src_lo1[1], m->src_lo1[2] },
+-            { m->src_hi0[0], m->src_hi0[1], m->src_hi0[2] }, { m->src_hi1[0], m->src_hi1[1], m->src_hi1[2] },
+-            { m->ws_lo0[0],  m->ws_lo0[1],  m->ws_lo0[2]  }, { m->ws_lo1[0],  m->ws_lo1[1],  m->ws_lo1[2]  },
+-            { m->ws_hi0[0],  m->ws_hi0[1],  m->ws_hi0[2]  }, { m->ws_hi1[0],  m->ws_hi1[1],  m->ws_hi1[2]  }, hit };
+-        pool_run(pool, rs32_upper_worker, &up);
+-        rs32_lower_ctx_t lo = { use_uniform, 1, cid,
+-            { m->ws_lo0[0],  m->ws_lo0[1],  m->ws_lo0[2]  }, { m->ws_lo1[0],  m->ws_lo1[1],  m->ws_lo1[2]  },
+-            { m->ws_hi0[0],  m->ws_hi0[1],  m->ws_hi0[2]  }, { m->ws_hi1[0],  m->ws_hi1[1],  m->ws_hi1[2]  },
+-            NULL, hit, pf->u0_idx, pf->nu0, pf->u0_leaf0 };
+-        pool_run(pool, rs32_lower_worker, &lo);
++    /* Selective Slab Replay: fused single-read 4-coset path when total_hits <= RS32_N_SLABS (always true at 262K!) */
++    {
++        uint32_t total_hits = 0;
++        uint8_t hit_all[RS32_N_COSETS][RS32_N_SLABS]; memset(hit_all, 0, sizeof(hit_all));
++        uint8_t coset_any[RS32_N_COSETS]; memset(coset_any, 0, sizeof(coset_any));
++        for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
++            uint32_t c_lo = (cid << LOG_K) >> 1, c_hi = c_lo + (N_K >> 1);
++            for (uint32_t q = 0; q < pf->nu0; q++) {
++                uint32_t idx = pf->u0_idx[q];
++                if (idx >= c_lo && idx < c_hi) {
++                    uint32_t sl = (idx - c_lo) >> (RS32_SLAB_B - 1);
++                    if (!hit_all[cid][sl]) { hit_all[cid][sl] = 1; total_hits++; coset_any[cid] = 1; }
++                }
++            }
++        }
++        int all_f16_up = !use_uniform;
++        if (all_f16_up) {
++            for (uint32_t cid = 0; cid < RS32_N_COSETS && all_f16_up; cid++) {
++                uint32_t x_coset = cid << LOG_K;
++                for (int i = LOG_K - 1; i >= RS32_SLAB_B && all_f16_up; i--) {
++                    uint32_t stride = 1u << (i - RS32_SLAB_B + 1);
++                    for (uint32_t blk = 0; blk < RS32_N_SLABS; blk += stride)
++                        if (!g_tw_stage[i][(x_coset | (blk << RS32_SLAB_B)) >> (i + 1)].is_small) { all_f16_up = 0; break; }
++                }
++            }
++        }
++        if (all_f16_up && total_hits > 0 && total_hits <= RS32_N_SLABS) {
++            rs32_replay4_ctx_t r4 = {
++                { m->src_lo0[0], m->src_lo0[1], m->src_lo0[2] }, { m->src_lo1[0], m->src_lo1[1], m->src_lo1[2] },
++                { m->src_hi0[0], m->src_hi0[1], m->src_hi0[2] }, { m->src_hi1[0], m->src_hi1[1], m->src_hi1[2] },
++                { m->ws_lo0[0],  m->ws_lo0[1],  m->ws_lo0[2]  }, { m->ws_lo1[0],  m->ws_lo1[1],  m->ws_lo1[2]  },
++                { m->ws_hi0[0],  m->ws_hi0[1],  m->ws_hi0[2]  }, { m->ws_hi1[0],  m->ws_hi1[1],  m->ws_hi1[2]  },
++                {{0}}, {0}, total_hits, {0}, {0}, pf->u0_idx, pf->nu0, pf->u0_leaf0
++            };
++            uint32_t sid = 0;
++            for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
++                r4.coset_any[cid] = coset_any[cid];
++                for (uint32_t sl = 0; sl < RS32_N_SLABS; sl++) {
++                    if (hit_all[cid][sl]) {
++                        r4.slot_map[cid][sl] = (uint16_t)sid;
++                        r4.slot_cid[sid] = cid; r4.slot_slab[sid] = sl; sid++;
++                    } else r4.slot_map[cid][sl] = 0xFFFFu;
++                }
++            }
++            pool_run(pool, rs32_upper_replay4_worker, &r4);
++            pool_run(pool, rs32_lower_replay4_worker, &r4);
++        } else {
++            for (uint32_t cid = 0; cid < RS32_N_COSETS; cid++) {
++                if (!coset_any[cid]) continue;
++                rs32_upper_ctx_t up = { use_uniform, cid,
++                    { m->src_lo0[0], m->src_lo0[1], m->src_lo0[2] }, { m->src_lo1[0], m->src_lo1[1], m->src_lo1[2] },
++                    { m->src_hi0[0], m->src_hi0[1], m->src_hi0[2] }, { m->src_hi1[0], m->src_hi1[1], m->src_hi1[2] },
++                    { m->ws_lo0[0],  m->ws_lo0[1],  m->ws_lo0[2]  }, { m->ws_lo1[0],  m->ws_lo1[1],  m->ws_lo1[2]  },
++                    { m->ws_hi0[0],  m->ws_hi0[1],  m->ws_hi0[2]  }, { m->ws_hi1[0],  m->ws_hi1[1],  m->ws_hi1[2]  }, hit_all[cid] };
++                pool_run(pool, rs32_upper_worker, &up);
++                rs32_lower_ctx_t lo = { use_uniform, 1, cid,
++                    { m->ws_lo0[0],  m->ws_lo0[1],  m->ws_lo0[2]  }, { m->ws_lo1[0],  m->ws_lo1[1],  m->ws_lo1[2]  },
++                    { m->ws_hi0[0],  m->ws_hi0[1],  m->ws_hi0[2]  }, { m->ws_hi1[0],  m->ws_hi1[1],  m->ws_hi1[2]  },
++                    NULL, hit_all[cid], pf->u0_idx, pf->nu0, pf->u0_leaf0 };
++                pool_run(pool, rs32_lower_worker, &lo);
++            }
++        }
+     }
+     double t5 = now_sec();
+     size_t wlen = rs32_serialize_lossless(pf, m, wire_out, wire_cap, led);

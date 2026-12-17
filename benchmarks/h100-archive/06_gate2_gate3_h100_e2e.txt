@@ -1,0 +1,24 @@
+===================================================================================
+Mithril H100 SXM End-to-End 5-Stage & Pro 1 Ablation Benchmark
+GPU: NVIDIA H100 80GB HBM3 (SM 9.0, SMs=132, HBM=79.2 GiB)
+===================================================================================
+
+[GATE 2 | H100 E2E | N=16384 (RS17) | iters=25 | proof=266492 B]
+  Total (incl H2D+D2H): p50=284.540 ms | p95=284.591 ms | peak=284.606 ms
+  Breakdown (p50 ms)  : H2D=0.039 | S1=0.071 | S2=5.757 | S3A=0.189 | S4=277.930 | S5=0.516 | D2H=0.029
+  Throughput (p50)    : 0.06M perms/s | Pruned-W4 (87p): 0.7K sigs/s | WOTS+C (117p): 0.5K sigs/s
+
+[GATE 2 | H100 E2E | N=65536 (RS19) | iters=25 | proof=332412 B]
+  Total (incl H2D+D2H): p50=1135.016 ms | p95=1135.184 ms | peak=1136.061 ms
+  Breakdown (p50 ms)  : H2D=0.127 | S1=0.231 | S2=22.350 | S3A=0.489 | S4=1110.588 | S5=1.195 | D2H=0.035
+  Throughput (p50)    : 0.06M perms/s | Pruned-W4 (87p): 0.7K sigs/s | WOTS+C (117p): 0.5K sigs/s
+
+[GATE 2 | H100 E2E | N=262144 (RS21) | iters=25 | proof=390364 B]
+  Total (incl H2D+D2H): p50=4543.245 ms | p95=4544.134 ms | peak=4544.265 ms
+  Breakdown (p50 ms)  : H2D=0.464 | S1=0.871 | S2=93.546 | S3A=1.899 | S4=4441.725 | S5=4.691 | D2H=0.054
+  Throughput (p50)    : 0.06M perms/s | Pruned-W4 (87p): 0.7K sigs/s | WOTS+C (117p): 0.5K sigs/s
+
+==================== GATE 3: 262K PRO 1 & KERNEL ABLATIONS (H100 sm_90a) ====================
+  [Stage 1 | 262K] thread-per-perm=15.204 ms | warp8=0.856 ms (17.77x)
+  [Stage 3A R0-R5 | 262K] proj_residual=0.768 ms | proj_lowreg=0.878 ms | cube_d3_bmma(16-slab)=0.073 ms | cube_d4_bmma(16-slab)=0.073 ms
+  [Stage 3A R6-R12 | 262K J=20480] Native P6 (255b)=2.021 ms | Native Direct-W (127b)=1.025 ms (1.97x) | Gram16 BMMA=0.283 ms | Gram16 U8MMA(80ch)=0.209 ms

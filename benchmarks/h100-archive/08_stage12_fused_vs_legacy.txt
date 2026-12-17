@@ -1,0 +1,12 @@
+--- 64K (2^16) legacy + 1lvl ---
+[GPU Stage 1+2 | RS19 N=65536 | DIAG-156Q (32B field, 32B digest — performance control) | Wit=DENSE_XY]
+  Host->CommitRoot: p50=27.561 ms (p95=27.588 ms) | H2D=0.122 | S1=3.909 | S2=23.529 ms | VRAM Used=934.8 MiB
+--- 64K (2^16) fused + 4lvl ---
+[GPU Stage 1+2 | RS19 N=65536 | DIAG-156Q (32B field, 32B digest — performance control) | Wit=DENSE_XY]
+  Host->CommitRoot: p50=26.492 ms (p95=26.518 ms) | H2D=0.122 | S1=3.918 | S2=22.449 ms | VRAM Used=934.8 MiB
+--- 262K (2^18) legacy + 1lvl ---
+[GPU Stage 1+2 | RS21 N=262144 | DIAG-156Q (32B field, 32B digest — performance control) | Wit=DENSE_XY]
+  Host->CommitRoot: p50=115.344 ms (p95=115.427 ms) | H2D=0.456 | S1=13.719 | S2=101.171 ms | VRAM Used=1730.8 MiB
+--- 262K (2^18) fused + 4lvl ---
+[GPU Stage 1+2 | RS21 N=262144 | DIAG-156Q (32B field, 32B digest — performance control) | Wit=DENSE_XY]
+  Host->CommitRoot: p50=108.218 ms (p95=108.286 ms) | H2D=0.454 | S1=13.762 | S2=94.012 ms | VRAM Used=1730.8 MiB

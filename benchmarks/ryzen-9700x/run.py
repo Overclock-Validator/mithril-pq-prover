@@ -17,12 +17,13 @@ WARMUP = 2
 MEASURED = 25
 
 
-def build(build_dir, family, log_size, arm):
+def build(build_dir, family, log_size, arm, source=None):
     narrow = family == "rs32"
     stem = "mithril_rs32" if narrow else "mithril_cpu_final"
     if arm == "optimized":
         stem += "_opt"
-    source = (Path("experiments") / (stem + ".c")).read_text()
+    if source is None:
+        source = (Path("experiments") / (stem + ".c")).read_text()
     if narrow:
         marker = "pt_tot[it] = pr_arr[it].total; vt_tot[it] = vp_arr[it].total;"
         profile, verify, length = "pr_arr[it]", "vp_arr[it].total", "wlen"

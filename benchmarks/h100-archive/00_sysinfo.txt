@@ -1,0 +1,5 @@
+name, driver_version, memory.total [MiB], clocks.max.sm [MHz], clocks.max.memory [MHz], power.limit [W]
+NVIDIA H100 80GB HBM3, 595.112.07, 81559 MiB, 1980 MHz, 2619 MHz, 700.00 W
+Cuda compilation tools, release 12.8, V12.8.93
+Build cuda_12.8.r12.8/compiler.35583870_0
+Model name:                              Intel(R) Xeon(R) Platinum 8468
